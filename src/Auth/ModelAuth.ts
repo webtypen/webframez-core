@@ -301,6 +301,13 @@ export class AuthScope extends WebAuth {
         return resolver.find<TMembership>(user, resource);
     }
 
+    /** Discover accessible resources through the same configured membership policy. */
+    async membershipResources<TMembership extends Model = Model, TResource extends Model = Model>(name: string, user: Model, Resource: typeof Model): Promise<AuthMembershipContext<TMembership, TResource>[]> {
+        const resolver = this.memberships.get(name);
+        if (!resolver) throw new Error(`Auth membership "${name}" is not configured.`);
+        return resolver.resources<TMembership, TResource>(user, Resource);
+    }
+
     /** Attaches a fresh membership only to a context authenticated by this scope. */
     async authorizeMembership<TMembership extends Model = Model>(req: Request, name: string, resource: Model): Promise<TMembership | null> {
         const auth = req.auth as AuthContext | null;

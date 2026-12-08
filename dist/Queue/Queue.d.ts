@@ -14,8 +14,10 @@ export declare class Queue {
     static createWorker(jobclasses: string[], options?: {
         concurrency?: number;
         intervalMs?: number;
+        maxLoadPerCpu?: number;
+        maxMemoryMB?: number;
     }): {
-        stop: ({ drain }?: {
+        stop: ({ drain: graceful }?: {
             drain?: boolean | undefined;
         }) => Promise<void>;
     };

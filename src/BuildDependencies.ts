@@ -27,6 +27,24 @@ export async function buildProductionDependencies(projectRoot: string, outDir: s
     if (/^\s*packages\s*:/m.test(metadata["pnpm-workspace.yaml"] || "") || /(?:^|[\s\x22\x27@])(?:file|link|workspace):/m.test(metadata["pnpm-lock.yaml"])) {
         throw new Error("Workspace/local dependencies require pnpm deploy instead.");
     }
+    // Include versioned patches in the independent production install and its cache key.
+    const collectPatches = async (relative: string) => {
+        const directory = path.join(projectRoot, relative);
+        const info = await fs.lstat(directory).catch(error => {
+            if (error.code === "ENOENT" && relative === "patches") return null;
+            throw error;
+        });
+        if (!info) return;
+        if (!info.isDirectory() || info.isSymbolicLink()) throw new Error("Patch directories must be regular directories.");
+        const entries = await fs.readdir(directory, { withFileTypes: true });
+        for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+            const name = path.join(relative, entry.name);
+            if (entry.isDirectory()) await collectPatches(name);
+            else if (entry.isFile()) metadata[name] = await fs.readFile(path.join(projectRoot, name), "utf8");
+            else throw new Error("Patch files must be regular files.");
+        }
+    };
+    await collectPatches("patches");
     const userconfig = process.env.NPM_CONFIG_USERCONFIG || process.env.npm_config_userconfig || path.join(projectRoot, ".npmrc");
     const registry = await fs.readFile(userconfig, "utf8").catch(() => "");
     const scope = crypto.createHash("sha256").update(projectRoot).digest("hex").slice(0, 24);
@@ -35,7 +53,10 @@ export async function buildProductionDependencies(projectRoot: string, outDir: s
     const previous = await fs.readFile(path.join(cache, "fingerprint"), "utf8").catch(() => "");
     if (previous !== key) await fs.rm(cache, {recursive: true, force: true});
     await fs.mkdir(cache, {recursive: true});
-    for (const [name, content] of Object.entries(metadata)) await fs.writeFile(path.join(cache, name), content);
+    for (const [name, content] of Object.entries(metadata)) {
+        await fs.mkdir(path.dirname(path.join(cache, name)), { recursive: true });
+        await fs.writeFile(path.join(cache, name), content);
+    }
     const started = Date.now();
     console.log(`[webframez] production dependencies: ${previous === key ? "reuse" : "cold"}`);
     try {

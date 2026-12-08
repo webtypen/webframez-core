@@ -186,3 +186,27 @@ builder.registerFieldType(ProjectField);
 `getFieldType(key)` retains its v1 return type `DataBuilderFieldType | null` and returns registered legacy object definitions. Built-in and newly registered class instances are available through `getFieldTypeInstance(key): DataBuilderFieldTypeInstance | null`. That lookup also adapts legacy registrations and respects existing `getFieldType` overrides; conversion, validation and autocomplete use it internally. Unknown keys return `null`.
 
 `tests/databuilder-types.test.cjs` compiles the v1 declarations, old-style subclasses and new class-based example against the generated public declarations. Runtime tests additionally verify override dispatch, rejection before writes, `super` delegation, thrown errors and nested fields.
+
+### Optional model persistence observers
+
+`ModelPersistence.observe({ matches, prepare, committed, failed, release })` adds an
+awaited persistence lifecycle without depending on a domain package. Only matched
+Models opt into it. DataBuilder retains the server-only Model constructor; it is
+removed from frontend schemas. The order is field conversion, existing `beforeSave`,
+observer preparation, final validation, storage, committed observers, `afterSave`.
+Registered DataBuilder validators also validate direct observed Model writes.
+
+`Model.save/update/delete` and DataBuilder share `ModelPersistence.run`. Nested writes
+for the same Model/record reuse the active operation during the write phase. `before`
+is the persisted document, `after` the final candidate, `conditions` supplies atomic
+write guards, and `operationId` remains stable for domain retries. Calls retain the
+request of a surrounding operation. No observer means existing Model persistence
+continues unchanged.
+
+Specialised atomic writes and imports can call `ModelPersistence.run({ model, action,
+before, after, request, reason }, async context => { ... })`. Load snapshots through
+`ModelPersistence.load` / `snapshot`, write `context.after`, include `context.conditions`
+in the atomic filter, check the matched count, and assign insert IDs to `context.after`.
+`ModelPersistence.validate(context)` performs final validation without writing.
+Observers can reject in `prepare`; errors carrying `errors[path]` and status 422
+identify a field validation failure. Domain journals belong to the observer package.

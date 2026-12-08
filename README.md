@@ -1051,3 +1051,49 @@ only after confirming that no previous build is running. WSM Force Clear removes
 `Route.head(path, handler, options)` registers metadata-only requests separately from GET.
 Group prefixes, middleware, domain filters and OPTIONS preflight resolution work as for other routes.
 Return headers with `res.header(...)` and finish with `res.end()`; no response body is needed.
+
+### Cooperative queue handoff and bounded concurrency
+
+Managed `queue:worker` processes accept `concurrency` (integer 1–32, default 1),
+`maxLoadPerCpu` (positive host load-average/CPU threshold) and `maxMemoryMB`
+(positive process RSS threshold) in `queue.workers.<key>`. The same options work
+with `Queue.createWorker`. Resource thresholds pause new claims; active handlers
+continue. They are admission thresholds, not hard memory limits or an autoscaler.
+CPU load averages are meaningful on Unix; do not configure that threshold on Windows.
+Async I/O jobs benefit from per-process concurrency. CPU-heavy synchronous jobs
+still require separate processes. Concurrency multiplies across replicas; keep
+shared database and provider capacity limits in place.
+
+```ts
+workers: {
+    ai: {
+        is_active: true,
+        jobclasses: ["AiRunResumeJob"],
+        includeBackupJobs: false,
+        concurrency: 4,
+        maxLoadPerCpu: 1.5,
+        maxMemoryMB: 1024,
+    },
+}
+```
+
+SIGTERM/SIGINT stops new claims and aborts `QueueExecutionContext.drainSignal`.
+This signal is separate from user cancellation and is not serialized into jobs.
+An ordinary handler finishes normally. A resumable `BaseQueueJob` may return
+`this.handoff()` **after** it has committed a recoverable checkpoint and released
+its domain lease. Core returns the same queue record to `pending`; a new worker
+resumes it. Returning that marker outside a draining worker is an error. Embedded
+pools request the same cooperative drain through `await pool.stop({ drain: true })`.
+
+`queue_jobs.handoff_count` and `handoffs` record every release and takeover:
+`sequence`, `from`/`to` (`worker`, `instance`, `pid`, `generation`), `requested_at`
+and `resumed_at`. `to` remains null until another worker claims the job. The
+managed execution history records `handed_off`. Transfers do not consume the
+attempt/error retry budget; the maximum job age still applies. These are normal
+job writes, so existing records need no backfill. Hard crashes remain governed
+by the domain's recovery/idempotency rules; this protocol does not replay unknown
+external writes or make arbitrary handlers resumable.
+
+WSM state files advertise `queue.handoff.v1`, `concurrency`, `active_count`,
+`active_jobs` and `handoffs_completed` (count for this process). Keep WSM as the
+only supervisor; configure at least two queue replicas for rolling availability.

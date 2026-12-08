@@ -322,6 +322,15 @@ class AuthScope extends WebAuth_1.WebAuth {
             return resolver.find(user, resource);
         });
     }
+    /** Discover accessible resources through the same configured membership policy. */
+    membershipResources(name, user, Resource) {
+        return __awaiter(this, void 0, void 0, function* () {
+            const resolver = this.memberships.get(name);
+            if (!resolver)
+                throw new Error(`Auth membership "${name}" is not configured.`);
+            return resolver.resources(user, Resource);
+        });
+    }
     /** Attaches a fresh membership only to a context authenticated by this scope. */
     authorizeMembership(req, name, resource) {
         return __awaiter(this, void 0, void 0, function* () {

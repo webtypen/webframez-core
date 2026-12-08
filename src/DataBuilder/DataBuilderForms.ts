@@ -38,10 +38,11 @@ export class DataBuilderForms {
                 : { ...legacy.fields, ...decorated };
         if (typeof fields !== "function" && !Object.keys(fields).length) return this;
         const type: DataBuilderType = {
+            model: ctor,
             key,
             singular: source.__singular,
             plural: source.__plural,
-            schema: { version: "1", ...legacy, collection: legacy.collection || source.__table || model.__table || key, fields },
+            schema: { version: "1", ...legacy, collection: legacy.collection || source.__table || model.__table || new ctor().__table || key, fields },
             forms: source.__forms,
         };
         this.registerType(type);

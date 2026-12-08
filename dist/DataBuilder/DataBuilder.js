@@ -24,6 +24,7 @@ var __awaiter = (this && this.__awaiter) || function (thisArg, _arguments, P, ge
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.DataBuilder = exports.DataBuilderFieldType = void 0;
+const ModelPersistence_1 = require("../Database/ModelPersistence");
 const DBConnection_1 = require("../Database/DBConnection");
 const DataBuilderForms_1 = require("./DataBuilderForms");
 const DataBuilderFieldsProcessor_1 = require("./DataBuilderFieldsProcessor");
@@ -50,6 +51,18 @@ class DataBuilder {
     }
     registerType(type) {
         this.forms.register(type);
+        if (type.model)
+            ModelPersistence_1.ModelPersistence.registerValidation(type.model, (context) => __awaiter(this, void 0, void 0, function* () {
+                var _a, _b;
+                const instance = new context.model();
+                const request = Object.assign(Object.create(Object.getPrototypeOf(context.request || {})), context.request || {}, {
+                    body: Object.assign(Object.assign({}, (_a = context.request) === null || _a === void 0 ? void 0 : _a.body), { __builder_type: type.key, __builder_id: ((_b = context.before) === null || _b === void 0 ? void 0 : _b[instance.__primaryKey || "_id"]) || "new", data: context.after }),
+                });
+                const fields = typeof type.schema.fields === "function" ? yield type.schema.fields(request) : type.schema.fields;
+                const errors = yield this.validateFields(yield DBConnection_1.DBConnection.getDocumentStore(instance.__connection), type, fields, request);
+                if (Object.keys(errors).length)
+                    throw Object.assign(new Error("Validierung fehlgeschlagen."), { status: 422, statusCode: 422, errors });
+            }));
         return this;
     }
     registerModelType(key, model) {
@@ -219,6 +232,8 @@ class DataBuilder {
                     legacyKeys = expanded.legacyKeys;
                 }
             }
+            const beforePersistence = updateId && ModelPersistence_1.ModelPersistence.observes(type.model)
+                ? yield ModelPersistence_1.ModelPersistence.load(type.model, updateId) : ModelPersistence_1.ModelPersistence.snapshot(element);
             element = yield this.applyFields(schemaFields, element, req.body.data, req.body.payload, undefined, structured, req);
             if (!element.__builder) {
                 element.__builder = {};
@@ -226,33 +241,57 @@ class DataBuilder {
             element.__builder.version = type.schema.version;
             element.__builder.collection = type.schema.collection;
             element.__builder.updated_at = new Date();
+            req.dataBuilderSaveHandlerSupported = true;
             if (typeof type.schema.beforeSave === "function") {
                 yield type.schema.beforeSave(element, req);
             }
             let changedId = null;
-            if (updateId) {
-                delete element[type.schema.primaryKey ? type.schema.primaryKey : "_id"];
-                const status = yield db.collection(collection).updateOne({
-                    _id: type.schema.primaryKeyPlain ? updateId.toString() : yield this.objectId(updateId),
-                }, (0, DataBuilderDocument_1.formDocumentUpdate)(element, legacyKeys), legacyKeys.length ? { ignoreUndefined: true } : undefined);
-                if (status && status.matchedCount) {
-                    changedId = updateId;
-                    element[type.schema.primaryKey ? type.schema.primaryKey : "_id"] = type.schema.primaryKeyPlain
-                        ? changedId.toString()
-                        : changedId;
+            const tracked = ModelPersistence_1.ModelPersistence.observes(type.model);
+            const persist = (persistence) => __awaiter(this, void 0, void 0, function* () {
+                const handled = type.schema.saveHandler ? yield type.schema.saveHandler(element, req) : null;
+                if (handled) {
+                    if (!handled.id)
+                        throw new Error("DataBuilder saveHandler did not return an ID.");
+                    changedId = handled.id;
+                    element[type.schema.primaryKey || "_id"] = changedId;
                 }
-            }
-            else {
-                const status = yield db
-                    .collection(collection)
-                    .insertOne(Object.assign(Object.assign({}, element), { [type.schema.primaryKey ? type.schema.primaryKey : "_id"]: undefined }));
-                if (status && status.insertedId) {
-                    changedId = status.insertedId;
-                    element[type.schema.primaryKey ? type.schema.primaryKey : "_id"] = type.schema.primaryKeyPlain
-                        ? changedId.toString()
-                        : changedId;
+                else if (updateId) {
+                    delete element[type.schema.primaryKey ? type.schema.primaryKey : "_id"];
+                    const status = yield db.collection(collection).updateOne(Object.assign(Object.assign({}, persistence.conditions), { _id: type.schema.primaryKeyPlain ? updateId.toString() : yield this.objectId(updateId) }), (0, DataBuilderDocument_1.formDocumentUpdate)(element, legacyKeys), legacyKeys.length ? { ignoreUndefined: true } : undefined);
+                    if (tracked && !(status === null || status === void 0 ? void 0 : status.matchedCount))
+                        throw Object.assign(new Error("Datensatz wurde zwischenzeitlich geändert."), { status: 409 });
+                    if (status && status.matchedCount) {
+                        changedId = updateId;
+                        element[type.schema.primaryKey ? type.schema.primaryKey : "_id"] = type.schema.primaryKeyPlain
+                            ? changedId.toString()
+                            : changedId;
+                    }
                 }
+                else {
+                    const status = yield db
+                        .collection(collection)
+                        .insertOne(Object.assign(Object.assign({}, element), { [type.schema.primaryKey ? type.schema.primaryKey : "_id"]: undefined }));
+                    if (status && status.insertedId) {
+                        changedId = status.insertedId;
+                        element[type.schema.primaryKey ? type.schema.primaryKey : "_id"] = type.schema.primaryKeyPlain
+                            ? changedId.toString()
+                            : changedId;
+                    }
+                }
+            });
+            if (tracked) {
+                yield ModelPersistence_1.ModelPersistence.run({
+                    model: type.model, action: "save", before: updateId ? beforePersistence : null,
+                    after: element, request: req, reason: "databuilder",
+                    validate: () => __awaiter(this, void 0, void 0, function* () {
+                        const checked = yield this.validateFields(db, type, schemaFields, Object.assign(Object.assign({}, req), { body: Object.assign(Object.assign({}, req.body), { data: element }) }), undefined, undefined, structured);
+                        if (Object.keys(checked || {}).length)
+                            throw Object.assign(new Error("Validierung fehlgeschlagen."), { errors: checked, status: 422 });
+                    }),
+                }, persist);
             }
+            else
+                yield persist({ conditions: {} });
             if (typeof type.schema.afterSave === "function") {
                 yield type.schema.afterSave(element, req);
             }
@@ -303,10 +342,20 @@ class DataBuilder {
             if (typeof type.schema.beforeDelete === "function") {
                 yield type.schema.beforeDelete(element, req);
             }
-            if (typeof type.schema.deleteHandler === "function")
-                yield type.schema.deleteHandler(element, req);
+            const remove = (context) => __awaiter(this, void 0, void 0, function* () {
+                if (typeof type.schema.deleteHandler === "function")
+                    yield type.schema.deleteHandler(element, req);
+                else {
+                    const result = yield db.collection(collection).deleteOne(Object.assign({ _id: element._id }, context.conditions));
+                    if (ModelPersistence_1.ModelPersistence.observes(type.model) && !result.deletedCount)
+                        throw Object.assign(new Error("Datensatz wurde zwischenzeitlich geändert."), { status: 409 });
+                }
+            });
+            if (ModelPersistence_1.ModelPersistence.observes(type.model)) {
+                yield ModelPersistence_1.ModelPersistence.run({ model: type.model, action: "delete", before: element, after: null, request: req, reason: "databuilder" }, remove);
+            }
             else
-                yield db.collection(collection).deleteOne({ _id: element._id });
+                yield remove({ conditions: {} });
             if (typeof type.schema.afterDelete === "function") {
                 yield type.schema.afterDelete(element, req);
             }

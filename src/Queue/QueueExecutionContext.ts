@@ -4,6 +4,16 @@ import { AsyncLocalStorage } from "async_hooks";
  * Consumers must reauthorize persisted identities before performing protected effects. */
 export class QueueExecutionContext {
     private static storage = new AsyncLocalStorage<Record<string, unknown>>();
+    private static drain = new AsyncLocalStorage<AbortSignal>();
+
+    /** Cooperative worker shutdown; never serialized into child jobs or used as cancellation. */
+    static get drainSignal(): AbortSignal | undefined {
+        return this.drain.getStore();
+    }
+
+    static withDrainSignal<T>(signal: AbortSignal, callback: () => T): T {
+        return this.drain.run(signal, callback);
+    }
 
     static capture(): Record<string, unknown> | undefined {
         const value = this.storage.getStore();

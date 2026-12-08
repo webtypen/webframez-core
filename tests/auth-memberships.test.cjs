@@ -19,8 +19,9 @@ function fixture() {
             const filters = [[key, operator, value]];
             return {
                 where(key, operator, value) { filters.push([key, operator, value]); return this; },
-                async first() { return rows.find(row => filters.every(([key, operator, value]) => value?.$in
-                    ? value.$in.includes(row[key]) : operator === '!=' ? row[key] !== value : row[key] === value)) || null; },
+                async get() { return rows.filter(row => filters.every(([key, operator, value]) => value?.$in
+                    ? value.$in.includes(row[key]) : operator === '!=' ? row[key] !== value : row[key] === value)); },
+                async first() { return (await this.get())[0] || null; },
             };
         }
     }
@@ -33,7 +34,11 @@ function fixture() {
             resourceConditions: [{ field: 'is_disabled', operator: '!=', value: true }],
         } } });
     const request = token => Object.assign(new Request(), { method: 'POST', headers: { authorization: `Bearer ${token}` } });
-    return { db, user, resource, row, scope, request };
+    const resources = [resource];
+    class Resource extends Model {
+        static where(key, operator, value) { return { get: async () => resources.filter(row => value.$in.includes(row[key])) }; }
+    }
+    return { db, user, resource, row, rows, resources, Resource, scope, request };
 }
 
 test('membership joins synchronized and legacy identities, rejects missing IDs and revoked memberships', async () => {
@@ -116,4 +121,40 @@ test('dynamic session environments are explicitly enabled and fixed environments
         isSessionAllowed: () => true, database: async () => db, idAdapter: db.idAdapter });
     await assert.rejects(fixed.create('alice', null, 'other-environment'), /not enabled/);
     assert.equal((await fixed.create('alice')).session.environment, 'fixed-environment');
+});
+
+
+test('membership discovery returns distinct current resources through synchronized and legacy bindings', async () => {
+    const { scope, user, row, rows, resource, resources, Resource } = fixture();
+    const second = Object.assign(new Model(), { _id: 'legacy-two' });
+    const foreign = Object.assign(new Model(), { _id: 'foreign' });
+    resources.push(second, foreign);
+    const legacy = Object.assign(new Model(), { user: user._id, environment: second._id });
+    rows.push(legacy, Object.assign(new Model(), { user: 'bob', environment: foreign._id }),
+        Object.assign(new Model(), { user: user._id, environment: resource._id }));
+    assert.deepEqual((await scope.membershipResources('environment', user, Resource)).map(x => x.resource), [resource, second]);
+    legacy.is_deleted = true;
+    assert.deepEqual((await scope.membershipResources('environment', user, Resource)).map(x => x.resource), [resource]);
+    resource.is_disabled = true;
+    assert.deepEqual(await scope.membershipResources('environment', user, Resource), []);
+    assert.deepEqual(await scope.membershipResources('environment', {}, Resource), []);
+    assert.deepEqual(await scope.membershipResources('environment', new Model(), Resource), []);
+    await assert.rejects(scope.membershipResources('unknown', user, Resource), /not configured/);
+});
+
+
+test('membership discovery accepts null query results for absent memberships and orphaned resources', async () => {
+    class Membership extends Model {
+        static where() { return { get: async () => null }; }
+    }
+    class Resource extends Model {
+        static where() { return { get: async () => null }; }
+    }
+    const user = Object.assign(new Model(), { _id: 'alice' });
+    const scope = new AuthScope({ model: Model, memberships: { resources: { model: Membership,
+        bindings: [{ user: { foreignKey: 'user', localKeys: ['_id'] }, resource: { foreignKey: 'resource', localKeys: ['_id'] } }],
+    } } });
+    assert.deepEqual(await scope.membershipResources('resources', user, Resource), []);
+    Membership.where = () => ({ get: async () => [{ user: 'alice', resource: 'deleted' }] });
+    assert.deepEqual(await scope.membershipResources('resources', user, Resource), []);
 });

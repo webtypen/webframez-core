@@ -533,6 +533,20 @@ reference rather than matching all aliases. `findMembership(name, user, resource
 trusted-server adapter for integrations that already authenticate through another transport.
 It does not authenticate the supplied user or create a request auth context.
 
+`membershipResources(name, user, ResourceModel)` returns current
+`{ membership, resource }` pairs for a trusted, already authenticated user model.
+It follows the configured user-to-membership and membership-to-resource bindings,
+queries only referenced resources, deduplicates local/synchronized aliases and
+reuses `findMembership` for current status checks. This supports account-wide
+resource pickers without listing every tenant. It does not authenticate the user
+or attach request context; authorize the selected resource again when it is used.
+
+```ts
+const environments = await scope.membershipResources<EnvironmentUser, Environment>(
+    "environment", req.user, Environment,
+);
+```
+
 ## Bearer scopes for separate API origins
 
 Cookie scopes remain the default. An explicitly configured `transport: "bearer"` scope

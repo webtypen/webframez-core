@@ -1,3 +1,4 @@
+import { ModelPersistence } from "../Database/ModelPersistence";
 import type { DocumentDatabase } from "../Database/DatabaseAdapter";
 import { Request } from "../Router/Request";
 import { DBConnection } from "../Database/DBConnection";
@@ -35,6 +36,16 @@ export class DataBuilder {
 
     registerType(type: DataBuilderType) {
         this.forms.register(type);
+        if (type.model) ModelPersistence.registerValidation(type.model, async context => {
+            const instance = new context.model();
+            const request = Object.assign(Object.create(Object.getPrototypeOf(context.request || {})), context.request || {}, {
+                body: { ...context.request?.body, __builder_type: type.key,
+                    __builder_id: context.before?.[instance.__primaryKey || "_id"] || "new", data: context.after },
+            });
+            const fields = typeof type.schema.fields === "function" ? await type.schema.fields(request) : type.schema.fields;
+            const errors = await this.validateFields(await DBConnection.getDocumentStore(instance.__connection), type, fields, request);
+            if (Object.keys(errors).length) throw Object.assign(new Error("Validierung fehlgeschlagen."), { status: 422, statusCode: 422, errors });
+        });
         return this;
     }
 
@@ -262,6 +273,8 @@ export class DataBuilder {
             }
         }
 
+        const beforePersistence = updateId && ModelPersistence.observes(type.model)
+            ? await ModelPersistence.load(type.model!, updateId) : ModelPersistence.snapshot(element);
         element = await this.applyFields(schemaFields, element, req.body.data, req.body.payload, undefined, structured, req);
         if (!element.__builder) {
             element.__builder = {};
@@ -270,38 +283,60 @@ export class DataBuilder {
         element.__builder.collection = type.schema.collection;
         element.__builder.updated_at = new Date();
 
+        (req as any).dataBuilderSaveHandlerSupported = true;
         if (typeof type.schema.beforeSave === "function") {
             await type.schema.beforeSave(element, req);
         }
 
         let changedId: any = null;
-        if (updateId) {
-            delete element[type.schema.primaryKey ? type.schema.primaryKey : "_id"];
+        const tracked = ModelPersistence.observes(type.model);
+        const persist = async (persistence: { conditions: Record<string, any> }) => {
+            const handled = type.schema.saveHandler ? await type.schema.saveHandler(element, req) : null;
+            if (handled) {
+                if (!handled.id) throw new Error("DataBuilder saveHandler did not return an ID.");
+                changedId = handled.id;
+                element[type.schema.primaryKey || "_id"] = changedId;
+            } else if (updateId) {
+                delete element[type.schema.primaryKey ? type.schema.primaryKey : "_id"];
 
-            const status = await db.collection(collection).updateOne(
-                {
-                    _id: type.schema.primaryKeyPlain ? updateId.toString() : await this.objectId(updateId),
+                const status = await db.collection(collection).updateOne(
+                    {
+                        ...persistence.conditions,
+                        _id: type.schema.primaryKeyPlain ? updateId.toString() : await this.objectId(updateId),
+                    },
+                    formDocumentUpdate(element, legacyKeys),
+                    legacyKeys.length ? { ignoreUndefined: true } : undefined,
+                );
+                if (tracked && !status?.matchedCount) throw Object.assign(new Error("Datensatz wurde zwischenzeitlich geändert."), { status: 409 });
+                if (status && status.matchedCount) {
+                    changedId = updateId;
+                    element[type.schema.primaryKey ? type.schema.primaryKey : "_id"] = type.schema.primaryKeyPlain
+                        ? changedId.toString()
+                        : changedId;
+                }
+            } else {
+                const status = await db
+                    .collection(collection)
+                    .insertOne({ ...element, [type.schema.primaryKey ? type.schema.primaryKey : "_id"]: undefined });
+                if (status && status.insertedId) {
+                    changedId = status.insertedId;
+                    element[type.schema.primaryKey ? type.schema.primaryKey : "_id"] = type.schema.primaryKeyPlain
+                        ? changedId.toString()
+                        : changedId;
+                }
+            }
+
+        };
+        if (tracked) {
+            await ModelPersistence.run({
+                model: type.model!, action: "save", before: updateId ? beforePersistence : null,
+                after: element, request: req, reason: "databuilder",
+                validate: async () => {
+                    const checked = await this.validateFields(db, type, schemaFields, { ...req, body: { ...req.body, data: element } } as Request, undefined, undefined, structured);
+                    if (Object.keys(checked || {}).length) throw Object.assign(new Error("Validierung fehlgeschlagen."), { errors: checked, status: 422 });
                 },
-                formDocumentUpdate(element, legacyKeys),
-                legacyKeys.length ? { ignoreUndefined: true } : undefined,
-            );
-            if (status && status.matchedCount) {
-                changedId = updateId;
-                element[type.schema.primaryKey ? type.schema.primaryKey : "_id"] = type.schema.primaryKeyPlain
-                    ? changedId.toString()
-                    : changedId;
-            }
-        } else {
-            const status = await db
-                .collection(collection)
-                .insertOne({ ...element, [type.schema.primaryKey ? type.schema.primaryKey : "_id"]: undefined });
-            if (status && status.insertedId) {
-                changedId = status.insertedId;
-                element[type.schema.primaryKey ? type.schema.primaryKey : "_id"] = type.schema.primaryKeyPlain
-                    ? changedId.toString()
-                    : changedId;
-            }
-        }
+            }, persist);
+        } else await persist({ conditions: {} });
 
         if (typeof type.schema.afterSave === "function") {
             await type.schema.afterSave(element, req);
@@ -361,8 +396,16 @@ export class DataBuilder {
             await type.schema.beforeDelete(element, req);
         }
 
-        if (typeof type.schema.deleteHandler === "function") await type.schema.deleteHandler(element, req);
-        else await db.collection(collection).deleteOne({ _id: element._id });
+        const remove = async (context: { conditions: Record<string, any> }) => {
+            if (typeof type.schema.deleteHandler === "function") await type.schema.deleteHandler(element, req);
+            else {
+                const result = await db.collection(collection).deleteOne({ _id: element._id, ...context.conditions });
+                if (ModelPersistence.observes(type.model) && !result.deletedCount) throw Object.assign(new Error("Datensatz wurde zwischenzeitlich geändert."), { status: 409 });
+            }
+        };
+        if (ModelPersistence.observes(type.model)) {
+            await ModelPersistence.run({ model: type.model!, action: "delete", before: element, after: null, request: req, reason: "databuilder" }, remove);
+        } else await remove({ conditions: {} });
 
         if (typeof type.schema.afterDelete === "function") {
             await type.schema.afterDelete(element, req);

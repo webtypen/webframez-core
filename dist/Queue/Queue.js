@@ -13,6 +13,8 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.Queue = void 0;
+const QueueHandoff_1 = require("./QueueHandoff");
+const QueueWorkerCapacity_1 = require("./QueueWorkerCapacity");
 const QueueExecutionContext_1 = require("./QueueExecutionContext");
 const ErrorHandler_1 = require("../ErrorHandling/ErrorHandler");
 const crypto_1 = __importDefault(require("crypto"));
@@ -51,19 +53,21 @@ class Queue {
     /** Independent bounded worker pool. Draining stops claims and lets active jobs finish. */
     static createWorker(jobclasses, options = {}) {
         var _a, _b;
+        QueueWorkerCapacity_1.QueueWorkerCapacity.validate(options);
         const concurrency = (_a = options.concurrency) !== null && _a !== void 0 ? _a : 1;
         const intervalMs = (_b = options.intervalMs) !== null && _b !== void 0 ? _b : 1000;
         if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 32 || !Number.isFinite(intervalMs) || intervalMs < 10) {
             throw new Error("Invalid queue worker concurrency or polling interval.");
         }
         const controller = new AbortController();
+        const drain = new AbortController();
         const active = new Set();
         let stopped = false;
         const tick = () => {
             if (stopped)
                 return;
-            while (active.size < concurrency) {
-                const work = this.runOnce(jobclasses, controller.signal)
+            while (active.size < concurrency && QueueWorkerCapacity_1.QueueWorkerCapacity.available(options)) {
+                const work = QueueExecutionContext_1.QueueExecutionContext.withDrainSignal(drain.signal, () => this.runOnce(jobclasses, controller.signal))
                     .catch(error => ErrorHandler_1.ErrorHandler.report(error, { scope: "job", source: "queue.embedded.poll" }))
                     .then(() => undefined)
                     .finally(() => { active.delete(work); });
@@ -74,18 +78,20 @@ class Queue {
         timer.unref();
         tick();
         return {
-            stop: ({ drain = false } = {}) => __awaiter(this, void 0, void 0, function* () {
+            stop: ({ drain: graceful = false } = {}) => __awaiter(this, void 0, void 0, function* () {
                 stopped = true;
                 clearInterval(timer);
-                if (!drain)
+                drain.abort();
+                if (!graceful)
                     controller.abort();
                 yield Promise.all([...active]);
             }),
         };
     }
     static runOnce(jobclasses, signal) {
+        var _a, _b;
         return __awaiter(this, void 0, void 0, function* () {
-            if (signal === null || signal === void 0 ? void 0 : signal.aborted)
+            if ((signal === null || signal === void 0 ? void 0 : signal.aborted) || ((_a = QueueExecutionContext_1.QueueExecutionContext.drainSignal) === null || _a === void 0 ? void 0 : _a.aborted))
                 return;
             const jobs = yield this.collection(), now = new Date();
             yield jobs.updateMany({ status: "running", embedded_queue: true, lease_until: { $lt: now } }, { $set: { status: "pending", worker: null, recovered: true } });
@@ -94,8 +100,12 @@ class Queue {
             const job = claimed;
             if (!job)
                 return;
+            if ((signal === null || signal === void 0 ? void 0 : signal.aborted) || ((_b = QueueExecutionContext_1.QueueExecutionContext.drainSignal) === null || _b === void 0 ? void 0 : _b.aborted)) {
+                yield jobs.updateOne({ _id: job._id, lease_token: token, status: "running" }, { $set: { status: "pending", worker: null, started_at: null, lease_token: null, lease_until: null } });
+                return;
+            }
             return ErrorHandler_1.ErrorHandler.withContext({ scope: "job", operationId: token, source: "queue.embedded", job: { id: String(job._id), number: job.number, jobclass: job.jobclass, worker: this.worker, attempt: QueueRetryPolicy_1.QueueRetryPolicy.attempts(job) + 1 } }, () => __awaiter(this, void 0, void 0, function* () {
-                var _a;
+                var _c, _d;
                 const filter = { _id: job._id, lease_token: token, status: "running" };
                 const controller = new AbortController();
                 this.controllers.add(controller);
@@ -106,6 +116,8 @@ class Queue {
                 const heartbeat = setInterval(() => { void jobs.updateOne(filter, { $set: { lease_until: new Date(Date.now() + 60000) } }).then((result) => { if (!result.matchedCount)
                     controller.abort(); }).catch(() => controller.abort()); }, 15000);
                 heartbeat.unref();
+                const owner = { worker: this.worker, instance: this.worker, pid: process.pid, generation: this.worker };
+                job.handoffs = QueueHandoff_1.QueueHandoff.resume(job.handoffs, owner, now);
                 const previousAttempts = QueueRetryPolicy_1.QueueRetryPolicy.attempts(job);
                 const previousFailures = QueueRetryPolicy_1.QueueRetryPolicy.failures(job);
                 job.first_started_at = QueueRetryPolicy_1.QueueRetryPolicy.startedAt(job, now);
@@ -118,18 +130,24 @@ class Queue {
                             first_started_at: job.first_started_at,
                             attempts_made: job.attempts_made,
                             failed_attempts: previousFailures,
+                            handoffs: job.handoffs,
                         } });
                     if (!reserved.matchedCount)
                         return;
                     const Handler = QueueJobsRegisty_1.QueueJobsRegisty.getJobOrFail(job.jobclass);
                     handler = new Handler();
-                    policy = QueueRetryPolicy_1.QueueRetryPolicy.resolve(job.jobclass, Handler, yield ((_a = handler.retryPolicy) === null || _a === void 0 ? void 0 : _a.call(handler, job)));
+                    policy = QueueRetryPolicy_1.QueueRetryPolicy.resolve(job.jobclass, Handler, yield ((_c = handler.retryPolicy) === null || _c === void 0 ? void 0 : _c.call(handler, job)));
                     if (job.retry_exhaustion_attempts)
                         throw new QueueRetryLimitError_1.QueueRetryLimitError("Retry exhaustion finalization pending.");
                     QueueRetryPolicy_1.QueueRetryPolicy.assertCanRun(policy, job, previousAttempts, now);
                     const result = yield ErrorHandler_1.ErrorHandler.withContext({ scope: "job", operationId: token, source: "queue.embedded", job: { id: String(job._id), number: job.number, jobclass: job.jobclass, worker: this.worker, attempt: job.attempts_made } }, () => QueueExecutionContext_1.QueueExecutionContext.run(job.execution_context, () => handler.handle(Object.assign(Object.assign({}, job), { signal: controller.signal }))));
                     const endedAt = new Date();
-                    const retryAt = (result === null || result === void 0 ? void 0 : result.__execute_again)
+                    const handoff = (result === null || result === void 0 ? void 0 : result.__queue_handoff) === true;
+                    if (handoff && !((_d = QueueExecutionContext_1.QueueExecutionContext.drainSignal) === null || _d === void 0 ? void 0 : _d.aborted))
+                        throw new Error("Queue handoff requires a draining worker.");
+                    if (handoff)
+                        job.handoffs = QueueHandoff_1.QueueHandoff.release(job.handoffs, owner, endedAt);
+                    const retryAt = handoff ? endedAt : (result === null || result === void 0 ? void 0 : result.__execute_again)
                         ? QueueRetryPolicy_1.QueueRetryPolicy.rescheduleAt(policy, job, job.attempts_made, result.__execute_again, endedAt)
                         : null;
                     yield jobs.updateOne(filter, { $set: {
@@ -138,6 +156,9 @@ class Queue {
                             ended_at: retryAt ? null : endedAt,
                             worker: null,
                             error: null,
+                            attempts_made: handoff ? previousAttempts : job.attempts_made,
+                            handoffs: job.handoffs,
+                            handoff_count: job.handoffs.length,
                         } });
                 }
                 catch (error) {

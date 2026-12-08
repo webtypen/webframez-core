@@ -33,6 +33,48 @@ class AuthMembership {
         const key = this.options.sessionEnvironmentKey;
         return !environment || !key || String(resource === null || resource === void 0 ? void 0 : resource[key]) === environment;
     }
+    /** List only resources referenced by the user's configured membership bindings.
+     * Reuse find() for fresh authorization; enumeration is never an authorization cache.
+     */
+    resources(user, Resource) {
+        return __awaiter(this, void 0, void 0, function* () {
+            if (!(user instanceof Model_1.Model) || !this.matches(user, this.options.userConditions))
+                return [];
+            const candidates = new Map();
+            for (const binding of this.options.bindings) {
+                let ids = binding.user.localKeys.map(key => user[key]).filter(value => value !== null && value !== undefined && value !== "");
+                if (binding.user.firstAvailable)
+                    ids = ids.slice(0, 1);
+                if (!ids.length)
+                    continue;
+                let query = this.options.model.where(binding.user.foreignKey, "=", { $in: ids });
+                for (const condition of this.options.conditions || [])
+                    query = query.where(condition.field, condition.operator, condition.value);
+                const memberships = (yield query.get()) || [];
+                const references = memberships.map((row) => row[binding.resource.foreignKey]).filter((value) => value !== null && value !== undefined && value !== "");
+                if (!references.length)
+                    continue;
+                for (const field of binding.resource.localKeys) {
+                    // Bound individual queries even for accounts with many memberships.
+                    for (let offset = 0; offset < references.length; offset += 500) {
+                        const resources = (yield Resource.where(field, "=", { $in: references.slice(offset, offset + 500) }).get()) || [];
+                        for (const resource of resources) {
+                            const id = resource[resource.__primaryKey];
+                            if (id !== null && id !== undefined)
+                                candidates.set(String(id), resource);
+                        }
+                    }
+                }
+            }
+            const result = [];
+            for (const resource of candidates.values()) {
+                const membership = yield this.find(user, resource);
+                if (membership)
+                    result.push({ membership, resource });
+            }
+            return result;
+        });
+    }
     find(user, resource) {
         return __awaiter(this, void 0, void 0, function* () {
             if (!(user instanceof Model_1.Model) || !(resource instanceof Model_1.Model)

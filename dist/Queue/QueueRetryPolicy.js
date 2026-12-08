@@ -38,7 +38,7 @@ class QueueRetryPolicy {
         return policy;
     }
     static attempts(job) {
-        return Math.max(this.counter(job.attempts_made), Array.isArray(job.executions) ? job.executions.length : 0);
+        return Math.max(this.counter(job.attempts_made), Array.isArray(job.executions) ? job.executions.filter((execution) => execution.status !== "handed_off").length : 0);
     }
     static failures(job) {
         return Math.max(this.counter(job.failed_attempts), Array.isArray(job.executions)

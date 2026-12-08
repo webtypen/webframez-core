@@ -11,6 +11,10 @@ export declare class BaseQueueJob {
     onRetryExhausted(job: any, error: Error): Promise<"finished" | void>;
     static create(props?: any): Promise<QueueJob>;
     log(...args: any): this;
+    /** Return only after persisting a resumable boundary during cooperative worker shutdown. */
+    handoff(): {
+        __queue_handoff: boolean;
+    };
     getLog(): string | null;
     wait(ms: number): Promise<unknown>;
     executeAgain(value?: number, unit?: "year" | "years" | "y" | "month" | "months" | "M" | "week" | "weeks" | "w" | "day" | "days" | "d" | "hour" | "hours" | "h" | "minute" | "minutes" | "m" | "second" | "seconds" | "s"): {

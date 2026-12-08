@@ -8,8 +8,13 @@ var __awaiter = (this && this.__awaiter) || function (thisArg, _arguments, P, ge
         step((generator = generator.apply(thisArg, _arguments || [])).next());
     });
 };
+var __importDefault = (this && this.__importDefault) || function (mod) {
+    return (mod && mod.__esModule) ? mod : { "default": mod };
+};
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.Model = exports.hasManyArray = exports.hasMany = exports.hasOne = void 0;
+const set_1 = __importDefault(require("lodash/set"));
+const ModelPersistence_1 = require("./ModelPersistence");
 const DBConnection_1 = require("./DBConnection");
 const QueryBuilder_1 = require("./QueryBuilder");
 function hasOne(modelGetter, foreignKey, localKey, queryFunction) {
@@ -309,7 +314,33 @@ class Model {
      * @returns Model
      */
     save() {
+        var _a;
         return __awaiter(this, void 0, void 0, function* () {
+            if (ModelPersistence_1.ModelPersistence.observes(this.constructor)) {
+                const before = yield ModelPersistence_1.ModelPersistence.load(this.constructor, this[this.__primaryKey]);
+                const own = this.getModelData();
+                const parent = ModelPersistence_1.ModelPersistence.current();
+                const nested = (parent === null || parent === void 0 ? void 0 : parent.phase) === "write" && parent.model === this.constructor && String((_a = parent.after) === null || _a === void 0 ? void 0 : _a[this.__primaryKey]) === String(this[this.__primaryKey]);
+                if (!nested && before && own.__referenceRevision && own.__referenceRevision !== before.__referenceRevision) {
+                    throw Object.assign(new Error("Datensatz wurde zwischenzeitlich geändert."), { status: 409, statusCode: 409 });
+                }
+                const after = Object.assign(Object.assign({}, ModelPersistence_1.ModelPersistence.snapshot(before || {})), own);
+                return ModelPersistence_1.ModelPersistence.run({ model: this.constructor, action: "save", before, after }, (context) => __awaiter(this, void 0, void 0, function* () {
+                    const db = yield DBConnection_1.DBConnection.getDocumentStore(this.__connection);
+                    let result;
+                    if (before) {
+                        result = yield db.collection(this.__table).updateOne(Object.assign({ [this.__primaryKey]: before[this.__primaryKey] }, context.conditions), { $set: context.after });
+                        if (!result.matchedCount)
+                            throw Object.assign(new Error("Datensatz wurde zwischenzeitlich geändert."), { status: 409 });
+                    }
+                    else {
+                        result = yield db.collection(this.__table).insertOne(context.after);
+                        context.after[this.__primaryKey] = result.insertedId;
+                    }
+                    Object.assign(this, context.after);
+                    return this;
+                }));
+            }
             let status = null;
             if (this[this.__primaryKey] !== undefined && this[this.__primaryKey]) {
                 // Update
@@ -341,6 +372,21 @@ class Model {
      */
     update(updateData) {
         return __awaiter(this, void 0, void 0, function* () {
+            if (ModelPersistence_1.ModelPersistence.observes(this.constructor)) {
+                const before = yield ModelPersistence_1.ModelPersistence.load(this.constructor, this[this.__primaryKey]);
+                if (!before)
+                    throw new Error("Datensatz nicht gefunden.");
+                const after = ModelPersistence_1.ModelPersistence.snapshot(before);
+                for (const [key, value] of Object.entries(updateData))
+                    (0, set_1.default)(after, key, value);
+                yield ModelPersistence_1.ModelPersistence.run({ model: this.constructor, action: "save", before, after }, (context) => __awaiter(this, void 0, void 0, function* () {
+                    const db = yield DBConnection_1.DBConnection.getDocumentStore(this.__connection);
+                    const result = yield db.collection(this.__table).updateOne(Object.assign({ [this.__primaryKey]: before[this.__primaryKey] }, context.conditions), { $set: context.after });
+                    if (!result.matchedCount)
+                        throw Object.assign(new Error("Datensatz wurde zwischenzeitlich geändert."), { status: 409 });
+                }));
+                return;
+            }
             if (!this[this.__primaryKey]) {
                 throw new Error("Missing primary-key-value for update ...");
             }
@@ -359,6 +405,19 @@ class Model {
      */
     delete() {
         return __awaiter(this, void 0, void 0, function* () {
+            if (ModelPersistence_1.ModelPersistence.observes(this.constructor)) {
+                const before = yield ModelPersistence_1.ModelPersistence.load(this.constructor, this[this.__primaryKey]);
+                if (!before)
+                    return false;
+                yield ModelPersistence_1.ModelPersistence.run({ model: this.constructor, action: "delete", before, after: null }, (context) => __awaiter(this, void 0, void 0, function* () {
+                    const db = yield DBConnection_1.DBConnection.getDocumentStore(this.__connection);
+                    const result = yield db.collection(this.__table).deleteOne(Object.assign({ [this.__primaryKey]: before[this.__primaryKey] }, context.conditions));
+                    if (!result.deletedCount)
+                        throw Object.assign(new Error("Datensatz wurde zwischenzeitlich geändert."), { status: 409 });
+                }));
+                this.__is_deleted = true;
+                return true;
+            }
             if (!this[this.__primaryKey]) {
                 return false;
             }

@@ -70,7 +70,7 @@ export class QueueRetryPolicy {
     }
 
     static attempts(job: any): number {
-        return Math.max(this.counter(job.attempts_made), Array.isArray(job.executions) ? job.executions.length : 0);
+        return Math.max(this.counter(job.attempts_made), Array.isArray(job.executions) ? job.executions.filter((execution: any) => execution.status !== "handed_off").length : 0);
     }
 
     static failures(job: any): number {

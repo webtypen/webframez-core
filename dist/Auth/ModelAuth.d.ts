@@ -100,6 +100,8 @@ export declare class AuthScope extends WebAuth {
     resolve<TUser extends Model = Model>(req: Request, res?: Response): Promise<AuthContext<TUser> | null>;
     /** For integrations whose authenticated User was established by another trusted transport. */
     findMembership<TMembership extends Model = Model>(name: string, user: Model, resource: Model): Promise<TMembership | null>;
+    /** Discover accessible resources through the same configured membership policy. */
+    membershipResources<TMembership extends Model = Model, TResource extends Model = Model>(name: string, user: Model, Resource: typeof Model): Promise<AuthMembershipContext<TMembership, TResource>[]>;
     /** Attaches a fresh membership only to a context authenticated by this scope. */
     authorizeMembership<TMembership extends Model = Model>(req: Request, name: string, resource: Model): Promise<TMembership | null>;
     resolveCookies<TUser extends Model = Model>(cookies: Record<string, string | undefined>): Promise<AuthContext<TUser> | null>;

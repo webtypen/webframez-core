@@ -25,6 +25,8 @@ export async function fieldsForFrontend(
 }
 
 export async function typeForFrontend(type: any, req: Request, structured = false) {
+    const { model: _model, ...publicType } = type;
+    type = publicType;
     const newData: any = {};
     if (structured) {
         const main = { ...type.forms.main };

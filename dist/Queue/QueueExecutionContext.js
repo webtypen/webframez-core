@@ -5,6 +5,13 @@ const async_hooks_1 = require("async_hooks");
 /** Server-owned attribution that follows queued work. Never populate from request payloads.
  * Consumers must reauthorize persisted identities before performing protected effects. */
 class QueueExecutionContext {
+    /** Cooperative worker shutdown; never serialized into child jobs or used as cancellation. */
+    static get drainSignal() {
+        return this.drain.getStore();
+    }
+    static withDrainSignal(signal, callback) {
+        return this.drain.run(signal, callback);
+    }
     static capture() {
         const value = this.storage.getStore();
         return value ? JSON.parse(JSON.stringify(value)) : undefined;
@@ -15,3 +22,4 @@ class QueueExecutionContext {
 }
 exports.QueueExecutionContext = QueueExecutionContext;
 QueueExecutionContext.storage = new async_hooks_1.AsyncLocalStorage();
+QueueExecutionContext.drain = new async_hooks_1.AsyncLocalStorage();

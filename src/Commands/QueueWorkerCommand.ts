@@ -1,5 +1,7 @@
 import { QueueExecutionContext } from "../Queue/QueueExecutionContext";
 import fs from "fs";
+import { QueueHandoff } from "../Queue/QueueHandoff";
+import { QueueWorkerCapacity } from "../Queue/QueueWorkerCapacity";
 import crypto from "crypto";
 import path from "path";
 import moment from "moment-timezone";
@@ -35,6 +37,9 @@ export class QueueWorkerCommand extends ConsoleCommand {
     lastAutomationCheckAt: any = null;
 
     private stopping = false;
+    private readonly drain = new AbortController();
+    private readonly generation = crypto.randomUUID();
+    private readonly activeJobs = new Map<string, { id: string; number: number }>();
     private automationRun: Promise<void> | null = null;
     private runtimeState: Record<string, any> = {};
     private wakeWaiters = new Set<() => void>();
@@ -48,6 +53,7 @@ export class QueueWorkerCommand extends ConsoleCommand {
 
     requestStop() {
         this.stopping = true;
+        this.drain.abort();
         try {
             this.updateWorkerStatus({ status: "draining", status_at: new Date().toISOString() });
         } catch (error) {
@@ -58,7 +64,8 @@ export class QueueWorkerCommand extends ConsoleCommand {
     }
 
     private publishRuntimeState(values: Record<string, any>) {
-        this.runtimeState = { ...this.runtimeState, ...values, pid: process.pid, worker: this.workerKey };
+        this.runtimeState = { ...this.runtimeState, ...values, pid: process.pid, worker: this.workerKey,
+            protocol: "queue.handoff.v1", concurrency: this.workerConfig?.concurrency ?? 1, handoffs_completed: this.jobsHandedOff };
         const target = process.env.WEBFRAMEZ_QUEUE_STATE_FILE;
         if (!target) return;
         const temporary = `${target}.${process.pid}.tmp`;
@@ -70,6 +77,7 @@ export class QueueWorkerCommand extends ConsoleCommand {
     jobsExecuted = 0;
     jobsSucceeded = 0;
     jobsFailed = 0;
+    jobsHandedOff = 0;
     lastJob: any = null;
 
     log(message: string) {
@@ -159,6 +167,7 @@ export class QueueWorkerCommand extends ConsoleCommand {
             return;
         }
 
+        QueueWorkerCapacity.validate(this.workerConfig);
         this.workerKey = workerKey;
         this.startTime = moment().tz(this.workerConfig.timezone ? this.workerConfig.timezone : "Europe/Berlin");
         if (!this.init()) {
@@ -367,7 +376,11 @@ export class QueueWorkerCommand extends ConsoleCommand {
         });
     }
 
-    updateWorkerStatus(values: { [key: string]: boolean | string | number | null }) {
+    updateWorkerStatus(values: { [key: string]: any }) {
+        const jobs = [...this.activeJobs.values()];
+        values = { ...values, active_jobs: jobs, active_count: jobs.length,
+            current_job: jobs[0]?.id ?? null, current_job_number: jobs[0]?.number ?? null };
+        if (jobs.length && values.status === "waiting") values.status = "running";
         if (this.stopping && values.status !== "stopped") values = { ...values, status: "draining" };
         this.publishRuntimeState(values);
         const filePath = storageDir("queue", `worker_${this.workerInstanceKey}.json`);
@@ -598,6 +611,7 @@ export class QueueWorkerCommand extends ConsoleCommand {
                     JSON.stringify({ date: new Date() })
                 );
             }
+            this.requestStop();
             return true;
         }
         return false;
@@ -607,13 +621,34 @@ export class QueueWorkerCommand extends ConsoleCommand {
         const connection = await DBConnection.getConnection();
 
         this.updateWorkerStatus({ status: "waiting", current_job: null });
+        QueueWorkerCapacity.validate(this.workerConfig);
         this.automationRun = this.runAutomation();
+        const monitor = setInterval(() => this.checkStop(), 1000);
+        try {
+            const slots = Array.from({ length: this.workerConfig.concurrency ?? 1 }, () =>
+                QueueExecutionContext.withDrainSignal(this.drain.signal, () => this.runSlot(connection))
+                    .catch(error => { this.requestStop(); throw error; }));
+            // Never exit while another slot is still persisting its outcome.
+            const results = await Promise.allSettled(slots);
+            const failed = results.find(result => result.status === "rejected") as PromiseRejectedResult | undefined;
+            if (failed) throw failed.reason;
+        } finally {
+            clearInterval(monitor);
+        }
+    }
+
+    private async runSlot(connection: any) {
         while (true) {
             const now = moment().tz(this.workerConfig.timezone ? this.workerConfig.timezone : "Europe/Berlin");
 
             if (this.checkStop()) {
                 this.log(`Worker ${this.workerKey} received stop signal.`);
                 break;
+            }
+
+            if (!QueueWorkerCapacity.available(this.workerConfig)) {
+                await this.wait(1000);
+                continue;
             }
 
             const executionKey =
@@ -672,298 +707,319 @@ export class QueueWorkerCommand extends ConsoleCommand {
                 continue;
             }
 
-            this.log(
-                `Start Job #${job.number} - ${job.jobclass}` +
-                    (job.automation_execution
-                        ? ` (${job.automation_execution.type}: ${job.automation_execution.value}${
-                              job.automation_execution.identifier ? " - " + job.automation_execution.identifier : ""
-                          })`
-                        : "")
-            );
-            const startedAt = new Date();
-            this.updateWorkerStatus({
-                status: "running",
-                status_at: new Date().toISOString(),
-                current_job: job._id.toString(),
-                current_job_number: job.number,
-            });
-
-            const previousAttempts = QueueRetryPolicy.attempts(job);
-            const previousFailures = QueueRetryPolicy.failures(job);
-            job.first_started_at = QueueRetryPolicy.startedAt(job, startedAt);
-            job.attempts_made = previousAttempts + 1;
-            job.failed_attempts = previousFailures;
-            job.executions = [
-                { key: executionKey, worker: this.workerKey, status: "running", started_at: startedAt },
-                ...(job.executions && job.executions.length > 0 ? job.executions : []),
-            ];
-
-            await DBConnection.documentStore(connection)
-                .collection("queue_jobs")
-                .updateOne(
-                    { _id: job._id },
-                    {
-                        $set: {
-                            started_at: startedAt,
-                            ended_at: null,
-                            first_started_at: job.first_started_at,
-                            attempts_made: job.attempts_made,
-                            failed_attempts: job.failed_attempts,
-                            executions: job.executions,
-                        },
-                    }
+            this.activeJobs.set(String(job._id), { id: String(job._id), number: job.number });
+            try {
+                this.log(
+                    `Start Job #${job.number} - ${job.jobclass}` +
+                        (job.automation_execution
+                            ? ` (${job.automation_execution.type}: ${job.automation_execution.value}${
+                                  job.automation_execution.identifier ? " - " + job.automation_execution.identifier : ""
+                              })`
+                            : "")
                 );
-
-            this.currentJob = {
-                _id: job._id.toString(),
-                execution_key: executionKey,
-                started_at: startedAt,
-                job_executions_count: job.executions.length,
-            };
-
-            let retryPolicy: QueueRetryOptions | null = null;
-            let jobInstance: any = null;
-            let jobNotification: Notification | null = null;
-            const jobType: any = this.jobTypes && this.jobTypes[job.jobclass] ? this.jobTypes[job.jobclass] : null;
-            const jobOperationId = WebframezHooks.createOperationId("job");
-            await ErrorHandler.withContext({ scope: "job", operationId: jobOperationId, job: { id: String(job._id), number: job.number, jobclass: job.jobclass, worker: this.workerKey, instance: process.env.WEBFRAMEZ_QUEUE_INSTANCE, attempt: job.attempts_made } }, async () => {
-                await WebframezHooks.emit("queue.job.start", {
-                    operationId: jobOperationId,
-                    parentOperationId: this.workerOperationId,
-                    name: job.jobclass,
-                    attributes: {
-                        "webframez.queue.job": job.jobclass,
-                        "webframez.queue.worker": this.workerKey,
-                    },
+                const startedAt = new Date();
+                this.updateWorkerStatus({
+                    status: "running",
+                    status_at: new Date().toISOString(),
+                    current_job: job._id.toString(),
+                    current_job_number: job.number,
                 });
 
-                try {
-                    jobInstance = jobType ? new jobType() : null;
-                    retryPolicy = QueueRetryPolicy.resolve(job.jobclass, jobType, await jobInstance?.retryPolicy?.(job));
-                    if (job.retry_exhaustion_attempts) throw new QueueRetryLimitError("Retry exhaustion finalization pending.");
-                    QueueRetryPolicy.assertCanRun(retryPolicy, job, previousAttempts, startedAt);
+                const owner = { worker: this.workerKey!, instance: this.workerInstanceKey, pid: process.pid, generation: this.generation };
+                job.handoffs = QueueHandoff.resume(job.handoffs, owner, startedAt);
+                const previousAttempts = QueueRetryPolicy.attempts(job);
+                const previousFailures = QueueRetryPolicy.failures(job);
+                job.first_started_at = QueueRetryPolicy.startedAt(job, startedAt);
+                job.attempts_made = previousAttempts + 1;
+                job.failed_attempts = previousFailures;
+                job.executions = [
+                    { key: executionKey, worker: this.workerKey, owner, status: "running", started_at: startedAt },
+                    ...(job.executions && job.executions.length > 0 ? job.executions : []),
+                ];
 
-                    if (job.notification_queue_job) {
-                        if (!job._notification) {
-                            throw new Error(`Notification queue-job '${job._id.toString()}' has no _notification reference.`);
+                await DBConnection.documentStore(connection)
+                    .collection("queue_jobs")
+                    .updateOne(
+                        { _id: job._id },
+                        {
+                            $set: {
+                                started_at: startedAt,
+                                ended_at: null,
+                                first_started_at: job.first_started_at,
+                                attempts_made: job.attempts_made,
+                                failed_attempts: job.failed_attempts,
+                                executions: job.executions,
+                                handoffs: job.handoffs,
+                            },
                         }
-                        jobNotification = await NotificationService.getNotification(job._notification);
-                        const targetContext = await NotificationService.resolveTarget({
-                            target: jobNotification.target as string,
-                            target_id: jobNotification.target_id as any,
-                        });
-                        if (!targetContext?.targetModel) {
-                            throw new Error(
-                                `Notification queue-job '${job._id.toString()}' references a missing target.`,
-                            );
-                        }
-                        NotificationService.attachTargetModel(jobNotification, targetContext.targetModel);
-                        job.notification = jobNotification;
-                        await NotificationService.setChangingStatus(jobNotification, "running");
-                    }
+                    );
 
-                    if (!jobType) {
-                        throw new Error(`QueueError: Invalid job-type ${job.jobclass}`);
-                    }
+                this.currentJob = {
+                    _id: job._id.toString(),
+                    execution_key: executionKey,
+                    started_at: startedAt,
+                    job_executions_count: job.executions.length,
+                };
 
-                    const result: any = await ErrorHandler.withContext({ scope: "job", operationId: jobOperationId, job: { id: String(job._id), number: job.number, jobclass: job.jobclass, worker: this.workerKey, instance: process.env.WEBFRAMEZ_QUEUE_INSTANCE, attempt: job.attempts_made } }, () => QueueExecutionContext.run(job.execution_context, () => jobInstance.handle(job)));
-
-                    const endedAt = new Date();
-                    job.status = "finished";
-                    job.ended_at = endedAt;
-                    job.executions[0].status = "finished";
-                    job.executions[0].ended_at = endedAt;
-                    job.executions[0].log = jobInstance.getLog();
-                    job.executions[0].duration_ms = moment().diff(moment(startedAt), "milliseconds");
-
-                    if (result && typeof result === "object" && result.__execute_again) {
-                        job.status = "pending";
-                        job.ended_at = null;
-                        job.not_before = QueueRetryPolicy.rescheduleAt(retryPolicy, job, job.attempts_made, result.__execute_again, endedAt);
-                    }
-
-                    if (jobNotification) {
-                        await NotificationService.setChangingStatus(
-                            jobNotification,
-                            job.status === "pending" ? "pending" : "success",
-                        );
-                    }
-
-                    await DBConnection.documentStore(connection)
-                        .collection("queue_jobs")
-                        .updateOne(
-                            { _id: job._id },
-                            {
-                                $set: {
-                                    status: job.status,
-                                    ended_at: job.ended_at,
-                                    not_before: job.status === "pending" ? job.not_before : null,
-                                    executions: [...job.executions],
-                                },
-                            }
-                        );
-
-                    this.jobsSucceeded++;
-                    await WebframezHooks.emit("queue.job.end", {
+                let retryPolicy: QueueRetryOptions | null = null;
+                let jobInstance: any = null;
+                let jobNotification: Notification | null = null;
+                const jobType: any = this.jobTypes && this.jobTypes[job.jobclass] ? this.jobTypes[job.jobclass] : null;
+                const jobOperationId = WebframezHooks.createOperationId("job");
+                await ErrorHandler.withContext({ scope: "job", operationId: jobOperationId, job: { id: String(job._id), number: job.number, jobclass: job.jobclass, worker: this.workerKey, instance: process.env.WEBFRAMEZ_QUEUE_INSTANCE, attempt: job.attempts_made } }, async () => {
+                    await WebframezHooks.emit("queue.job.start", {
                         operationId: jobOperationId,
                         parentOperationId: this.workerOperationId,
                         name: job.jobclass,
-                        status: "ok",
-                        attributes: {
-                            "webframez.queue.job": job.jobclass,
-                            "webframez.queue.worker": this.workerKey,
-                            "webframez.queue.job.status": job.status,
-                        },
-                    });
-                    this.log(`Finished Job #${job.number} - ${job.jobclass} - ${(job.executions[0].duration_ms / 1000).toFixed(2)}s`);
-                } catch (e) {
-                    await WebframezHooks.emit("queue.job.error", {
-                        operationId: jobOperationId,
-                        parentOperationId: this.workerOperationId,
-                        name: job.jobclass,
-                        status: "error",
-                        error: e,
                         attributes: {
                             "webframez.queue.job": job.jobclass,
                             "webframez.queue.worker": this.workerKey,
                         },
                     });
-                    const errorMessage = e instanceof Error ? e.stack || e.message : String(e);
-                    const endedAt = new Date();
-                    job.failed_attempts = previousFailures + 1;
-                    let retryAt = retryPolicy
-                        ? QueueRetryPolicy.retryAt(retryPolicy, job, job.attempts_made, job.failed_attempts, e, endedAt)
-                        : null;
 
-                    let recovered = false;
-                    const exhausted = retryPolicy && (e instanceof QueueRetryLimitError
-                        || retryPolicy.retryOn !== "never" && (e as any)?.retryable !== false && (retryPolicy.retryOn === "all" || (e as any)?.retryable === true)
-                            && !retryAt);
-                    if (exhausted && jobInstance?.onRetryExhausted && (job.retry_exhaustion_attempts || 0) < retryPolicy!.maxFinalizationAttempts) {
-                        job.retry_exhaustion_attempts = (job.retry_exhaustion_attempts || 0) + 1;
-                        try {
-                            recovered = await QueueExecutionContext.run(job.execution_context, () => jobInstance.onRetryExhausted(job, e as Error)) === "finished";
-                            job.retry_exhaustion_error = null;
-                        } catch (finalizationError) {
-                            if ((finalizationError as any)?.retryable !== false && job.retry_exhaustion_attempts < retryPolicy!.maxFinalizationAttempts) {
-                                retryAt = new Date(endedAt.getTime() + retryPolicy!.delaySeconds * 1000);
+                    try {
+                        jobInstance = jobType ? new jobType() : null;
+                        retryPolicy = QueueRetryPolicy.resolve(job.jobclass, jobType, await jobInstance?.retryPolicy?.(job));
+                        if (job.retry_exhaustion_attempts) throw new QueueRetryLimitError("Retry exhaustion finalization pending.");
+                        QueueRetryPolicy.assertCanRun(retryPolicy, job, previousAttempts, startedAt);
+
+                        if (job.notification_queue_job) {
+                            if (!job._notification) {
+                                throw new Error(`Notification queue-job '${job._id.toString()}' has no _notification reference.`);
                             }
-                            job.retry_exhaustion_error = finalizationError instanceof Error ? finalizationError.message : "Queue exhaustion finalization failed.";
-                            await ErrorHandler.report(finalizationError, { scope: "job", source: "queue.retry.exhausted", job: { number: job.number, jobclass: job.jobclass } });
-                        }
-                    }
-
-                    await ErrorHandler.report(e, {
-                        scope: "job",
-                        source: "queue.worker.job.handle",
-                        job: {
-                            id: job && job._id ? job._id.toString() : undefined,
-                            number: job && job.number ? job.number : undefined,
-                            jobclass: job && job.jobclass ? job.jobclass : undefined,
-                            worker: this.workerKey,
-                            instance: process.env.WEBFRAMEZ_QUEUE_INSTANCE,
-                            attempt: job.attempts_made,
-                            status: recovered ? "finished" : retryAt ? "pending" : "failed",
-                            retryAt: retryAt?.toISOString() || null,
-                        },
-                        metadata: {
-                            executionKey: executionKey,
-                        },
-                    });
-
-                    let notificationFailureStatusSaved = false;
-                    if (jobNotification) {
-                        try {
-                            await NotificationService.setChangingStatus(jobNotification, recovered ? "success" : retryAt ? "pending" : "error", recovered ? undefined : errorMessage);
-                            notificationFailureStatusSaved = true;
-                        } catch (notificationError) {
-                            await ErrorHandler.report(notificationError, {
-                                scope: "job",
-                                source: "queue.worker.notification.status",
-                                job: {
-                                    id: job && job._id ? job._id.toString() : undefined,
-                                    number: job && job.number ? job.number : undefined,
-                                    jobclass: job && job.jobclass ? job.jobclass : undefined,
-                                    worker: this.workerKey,
-                                },
-                                metadata: {
-                                    notification: job._notification ? job._notification.toString() : null,
-                                },
+                            jobNotification = await NotificationService.getNotification(job._notification);
+                            const targetContext = await NotificationService.resolveTarget({
+                                target: jobNotification.target as string,
+                                target_id: jobNotification.target_id as any,
                             });
-                        }
-                    }
-
-                    if (!recovered && !retryAt && !notificationFailureStatusSaved && job.notification_queue_job && job._notification) {
-                        try {
-                            const notificationFound = await NotificationService.setQueueJobFailureStatus(
-                                job._notification,
-                                errorMessage,
-                            );
-                            if (!notificationFound) {
+                            if (!targetContext?.targetModel) {
                                 throw new Error(
-                                    `Notification queue-job '${job._id.toString()}' references a missing notification '${job._notification.toString()}'.`,
+                                    `Notification queue-job '${job._id.toString()}' references a missing target.`,
                                 );
                             }
-                        } catch (notificationError) {
-                            await ErrorHandler.report(notificationError, {
-                                scope: "job",
-                                source: "queue.worker.notification.status.fallback",
-                                job: {
-                                    id: job && job._id ? job._id.toString() : undefined,
-                                    number: job && job.number ? job.number : undefined,
-                                    jobclass: job && job.jobclass ? job.jobclass : undefined,
-                                    worker: this.workerKey,
-                                },
-                                metadata: {
-                                    notification: job._notification.toString(),
-                                },
-                            });
+                            NotificationService.attachTargetModel(jobNotification, targetContext.targetModel);
+                            job.notification = jobNotification;
+                            await NotificationService.setChangingStatus(jobNotification, "running");
                         }
-                    }
 
-                    job.status = recovered ? "finished" : retryAt ? "pending" : "failed";
-                    job.ended_at = retryAt ? null : endedAt;
-                    job.not_before = retryAt;
-                    job.executions[0].status = "failed";
-                    job.executions[0].ended_at = endedAt;
-                    job.executions[0].error = errorMessage;
-                    job.executions[0].duration_ms = moment().diff(moment(startedAt), "milliseconds");
+                        if (!jobType) {
+                            throw new Error(`QueueError: Invalid job-type ${job.jobclass}`);
+                        }
 
-                    if (jobInstance) {
+                        const result: any = await ErrorHandler.withContext({ scope: "job", operationId: jobOperationId, job: { id: String(job._id), number: job.number, jobclass: job.jobclass, worker: this.workerKey, instance: process.env.WEBFRAMEZ_QUEUE_INSTANCE, attempt: job.attempts_made } }, () => QueueExecutionContext.run(job.execution_context, () => jobInstance.handle(job)));
+
+                        const endedAt = new Date();
+                        job.status = "finished";
+                        job.ended_at = endedAt;
+                        job.executions[0].status = "finished";
+                        job.executions[0].ended_at = endedAt;
                         job.executions[0].log = jobInstance.getLog();
+                        job.executions[0].duration_ms = moment().diff(moment(startedAt), "milliseconds");
+
+                        if (result?.__queue_handoff) {
+                            if (!this.drain.signal.aborted) throw new Error("Queue handoff requires a draining worker.");
+                            job.status = "pending";
+                            job.ended_at = null;
+                            job.not_before = endedAt;
+                            job.attempts_made = previousAttempts;
+                            job.executions[0].status = "handed_off";
+                            job.handoffs = QueueHandoff.release(job.handoffs, owner, endedAt);
+                        } else if (result && typeof result === "object" && result.__execute_again) {
+                            job.status = "pending";
+                            job.ended_at = null;
+                            job.not_before = QueueRetryPolicy.rescheduleAt(retryPolicy, job, job.attempts_made, result.__execute_again, endedAt);
+                        }
+
+                        if (jobNotification) {
+                            await NotificationService.setChangingStatus(
+                                jobNotification,
+                                job.status === "pending" ? "pending" : "success",
+                            );
+                        }
+
+                        await DBConnection.documentStore(connection)
+                            .collection("queue_jobs")
+                            .updateOne(
+                                { _id: job._id },
+                                {
+                                    $set: {
+                                        status: job.status,
+                                        ended_at: job.ended_at,
+                                        not_before: job.status === "pending" ? job.not_before : null,
+                                        executions: [...job.executions],
+                                        attempts_made: job.attempts_made,
+                                        handoffs: job.handoffs,
+                                        handoff_count: job.handoffs.length,
+                                    },
+                                }
+                            );
+
+                        this.jobsSucceeded++;
+                        if (result?.__queue_handoff) this.jobsHandedOff++;
+                        await WebframezHooks.emit("queue.job.end", {
+                            operationId: jobOperationId,
+                            parentOperationId: this.workerOperationId,
+                            name: job.jobclass,
+                            status: "ok",
+                            attributes: {
+                                "webframez.queue.job": job.jobclass,
+                                "webframez.queue.worker": this.workerKey,
+                                "webframez.queue.job.status": job.status,
+                            },
+                        });
+                        this.log(`Finished Job #${job.number} - ${job.jobclass} - ${(job.executions[0].duration_ms / 1000).toFixed(2)}s`);
+                    } catch (e) {
+                        await WebframezHooks.emit("queue.job.error", {
+                            operationId: jobOperationId,
+                            parentOperationId: this.workerOperationId,
+                            name: job.jobclass,
+                            status: "error",
+                            error: e,
+                            attributes: {
+                                "webframez.queue.job": job.jobclass,
+                                "webframez.queue.worker": this.workerKey,
+                            },
+                        });
+                        const errorMessage = e instanceof Error ? e.stack || e.message : String(e);
+                        const endedAt = new Date();
+                        job.failed_attempts = previousFailures + 1;
+                        let retryAt = retryPolicy
+                            ? QueueRetryPolicy.retryAt(retryPolicy, job, job.attempts_made, job.failed_attempts, e, endedAt)
+                            : null;
+
+                        let recovered = false;
+                        const exhausted = retryPolicy && (e instanceof QueueRetryLimitError
+                            || retryPolicy.retryOn !== "never" && (e as any)?.retryable !== false && (retryPolicy.retryOn === "all" || (e as any)?.retryable === true)
+                                && !retryAt);
+                        if (exhausted && jobInstance?.onRetryExhausted && (job.retry_exhaustion_attempts || 0) < retryPolicy!.maxFinalizationAttempts) {
+                            job.retry_exhaustion_attempts = (job.retry_exhaustion_attempts || 0) + 1;
+                            try {
+                                recovered = await QueueExecutionContext.run(job.execution_context, () => jobInstance.onRetryExhausted(job, e as Error)) === "finished";
+                                job.retry_exhaustion_error = null;
+                            } catch (finalizationError) {
+                                if ((finalizationError as any)?.retryable !== false && job.retry_exhaustion_attempts < retryPolicy!.maxFinalizationAttempts) {
+                                    retryAt = new Date(endedAt.getTime() + retryPolicy!.delaySeconds * 1000);
+                                }
+                                job.retry_exhaustion_error = finalizationError instanceof Error ? finalizationError.message : "Queue exhaustion finalization failed.";
+                                await ErrorHandler.report(finalizationError, { scope: "job", source: "queue.retry.exhausted", job: { number: job.number, jobclass: job.jobclass } });
+                            }
+                        }
+
+                        await ErrorHandler.report(e, {
+                            scope: "job",
+                            source: "queue.worker.job.handle",
+                            job: {
+                                id: job && job._id ? job._id.toString() : undefined,
+                                number: job && job.number ? job.number : undefined,
+                                jobclass: job && job.jobclass ? job.jobclass : undefined,
+                                worker: this.workerKey,
+                                instance: process.env.WEBFRAMEZ_QUEUE_INSTANCE,
+                                attempt: job.attempts_made,
+                                status: recovered ? "finished" : retryAt ? "pending" : "failed",
+                                retryAt: retryAt?.toISOString() || null,
+                            },
+                            metadata: {
+                                executionKey: executionKey,
+                            },
+                        });
+
+                        let notificationFailureStatusSaved = false;
+                        if (jobNotification) {
+                            try {
+                                await NotificationService.setChangingStatus(jobNotification, recovered ? "success" : retryAt ? "pending" : "error", recovered ? undefined : errorMessage);
+                                notificationFailureStatusSaved = true;
+                            } catch (notificationError) {
+                                await ErrorHandler.report(notificationError, {
+                                    scope: "job",
+                                    source: "queue.worker.notification.status",
+                                    job: {
+                                        id: job && job._id ? job._id.toString() : undefined,
+                                        number: job && job.number ? job.number : undefined,
+                                        jobclass: job && job.jobclass ? job.jobclass : undefined,
+                                        worker: this.workerKey,
+                                    },
+                                    metadata: {
+                                        notification: job._notification ? job._notification.toString() : null,
+                                    },
+                                });
+                            }
+                        }
+
+                        if (!recovered && !retryAt && !notificationFailureStatusSaved && job.notification_queue_job && job._notification) {
+                            try {
+                                const notificationFound = await NotificationService.setQueueJobFailureStatus(
+                                    job._notification,
+                                    errorMessage,
+                                );
+                                if (!notificationFound) {
+                                    throw new Error(
+                                        `Notification queue-job '${job._id.toString()}' references a missing notification '${job._notification.toString()}'.`,
+                                    );
+                                }
+                            } catch (notificationError) {
+                                await ErrorHandler.report(notificationError, {
+                                    scope: "job",
+                                    source: "queue.worker.notification.status.fallback",
+                                    job: {
+                                        id: job && job._id ? job._id.toString() : undefined,
+                                        number: job && job.number ? job.number : undefined,
+                                        jobclass: job && job.jobclass ? job.jobclass : undefined,
+                                        worker: this.workerKey,
+                                    },
+                                    metadata: {
+                                        notification: job._notification.toString(),
+                                    },
+                                });
+                            }
+                        }
+
+                        job.status = recovered ? "finished" : retryAt ? "pending" : "failed";
+                        job.ended_at = retryAt ? null : endedAt;
+                        job.not_before = retryAt;
+                        job.executions[0].status = "failed";
+                        job.executions[0].ended_at = endedAt;
+                        job.executions[0].error = errorMessage;
+                        job.executions[0].duration_ms = moment().diff(moment(startedAt), "milliseconds");
+
+                        if (jobInstance) {
+                            job.executions[0].log = jobInstance.getLog();
+                        }
+
+                        await DBConnection.documentStore(connection)
+                            .collection("queue_jobs")
+                            .updateOne(
+                                { _id: job._id },
+                                {
+                                    $set: {
+                                        status: job.status,
+                                        ended_at: job.ended_at,
+                                        not_before: job.not_before,
+                                        failed_attempts: job.failed_attempts,
+                                        retry_exhaustion_error: job.retry_exhaustion_error || null,
+                                        retry_exhaustion_attempts: job.retry_exhaustion_attempts || 0,
+                                        executions: [...job.executions],
+                                    },
+                                }
+                            );
+                        this.jobsFailed++;
+                        this.log(recovered ? `Reconciled Job #${job.number} - ${job.jobclass} at retry exhaustion` : retryAt
+                            ? `Retry Job #${job.number} - ${job.jobclass} at ${retryAt.toISOString()} (attempt ${job.attempts_made}/${retryPolicy!.maxAttempts}, error ${job.failed_attempts}/${retryPolicy!.maxErrorRetries + 1})`
+                            : `Failed Job #${job.number} - ${job.jobclass} - ${(job.executions[0].duration_ms / 1000).toFixed(2)}s`);
                     }
 
-                    await DBConnection.documentStore(connection)
-                        .collection("queue_jobs")
-                        .updateOne(
-                            { _id: job._id },
-                            {
-                                $set: {
-                                    status: job.status,
-                                    ended_at: job.ended_at,
-                                    not_before: job.not_before,
-                                    failed_attempts: job.failed_attempts,
-                                    retry_exhaustion_error: job.retry_exhaustion_error || null,
-                                    retry_exhaustion_attempts: job.retry_exhaustion_attempts || 0,
-                                    executions: [...job.executions],
-                                },
-                            }
-                        );
-                    this.jobsFailed++;
-                    this.log(recovered ? `Reconciled Job #${job.number} - ${job.jobclass} at retry exhaustion` : retryAt
-                        ? `Retry Job #${job.number} - ${job.jobclass} at ${retryAt.toISOString()} (attempt ${job.attempts_made}/${retryPolicy!.maxAttempts}, error ${job.failed_attempts}/${retryPolicy!.maxErrorRetries + 1})`
-                        : `Failed Job #${job.number} - ${job.jobclass} - ${(job.executions[0].duration_ms / 1000).toFixed(2)}s`);
-                }
+                });
 
-            });
+                this.jobsExecuted++;
+                this.currentJob = null;
 
-            this.jobsExecuted++;
-            this.currentJob = null;
-
-            this.updateWorkerStatus({
-                status: "waiting",
-                last_job: job._id.toString(),
-            });
+                this.updateWorkerStatus({
+                    status: "waiting",
+                    last_job: job._id.toString(),
+                });
+            } finally {
+                this.activeJobs.delete(String(job._id));
+                this.updateWorkerStatus({ status: "waiting" });
+            }
             await this.waitRun();
         }
     }

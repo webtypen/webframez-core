@@ -43,6 +43,30 @@ function buildProductionDependencies(projectRoot, outDir, ignoreScripts = false)
         if (/^\s*packages\s*:/m.test(metadata["pnpm-workspace.yaml"] || "") || /(?:^|[\s\x22\x27@])(?:file|link|workspace):/m.test(metadata["pnpm-lock.yaml"])) {
             throw new Error("Workspace/local dependencies require pnpm deploy instead.");
         }
+        // Include versioned patches in the independent production install and its cache key.
+        const collectPatches = (relative) => __awaiter(this, void 0, void 0, function* () {
+            const directory = node_path_1.default.join(projectRoot, relative);
+            const info = yield promises_1.default.lstat(directory).catch(error => {
+                if (error.code === "ENOENT" && relative === "patches")
+                    return null;
+                throw error;
+            });
+            if (!info)
+                return;
+            if (!info.isDirectory() || info.isSymbolicLink())
+                throw new Error("Patch directories must be regular directories.");
+            const entries = yield promises_1.default.readdir(directory, { withFileTypes: true });
+            for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+                const name = node_path_1.default.join(relative, entry.name);
+                if (entry.isDirectory())
+                    yield collectPatches(name);
+                else if (entry.isFile())
+                    metadata[name] = yield promises_1.default.readFile(node_path_1.default.join(projectRoot, name), "utf8");
+                else
+                    throw new Error("Patch files must be regular files.");
+            }
+        });
+        yield collectPatches("patches");
         const userconfig = process.env.NPM_CONFIG_USERCONFIG || process.env.npm_config_userconfig || node_path_1.default.join(projectRoot, ".npmrc");
         const registry = yield promises_1.default.readFile(userconfig, "utf8").catch(() => "");
         const scope = node_crypto_1.default.createHash("sha256").update(projectRoot).digest("hex").slice(0, 24);
@@ -52,8 +76,10 @@ function buildProductionDependencies(projectRoot, outDir, ignoreScripts = false)
         if (previous !== key)
             yield promises_1.default.rm(cache, { recursive: true, force: true });
         yield promises_1.default.mkdir(cache, { recursive: true });
-        for (const [name, content] of Object.entries(metadata))
+        for (const [name, content] of Object.entries(metadata)) {
+            yield promises_1.default.mkdir(node_path_1.default.dirname(node_path_1.default.join(cache, name)), { recursive: true });
             yield promises_1.default.writeFile(node_path_1.default.join(cache, name), content);
+        }
         const started = Date.now();
         console.log(`[webframez] production dependencies: ${previous === key ? "reuse" : "cold"}`);
         try {

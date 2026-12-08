@@ -12,6 +12,9 @@ export declare class QueueWorkerCommand extends ConsoleCommand {
     workerHadError: boolean;
     lastAutomationCheckAt: any;
     private stopping;
+    private readonly drain;
+    private readonly generation;
+    private readonly activeJobs;
     private automationRun;
     private runtimeState;
     private wakeWaiters;
@@ -22,6 +25,7 @@ export declare class QueueWorkerCommand extends ConsoleCommand {
     jobsExecuted: number;
     jobsSucceeded: number;
     jobsFailed: number;
+    jobsHandedOff: number;
     lastJob: any;
     log(message: string): void;
     private formatAutomationCommand;
@@ -35,7 +39,7 @@ export declare class QueueWorkerCommand extends ConsoleCommand {
     waitRun(): Promise<unknown>;
     cancelRun(jobId: any): Promise<unknown>;
     updateWorkerStatus(values: {
-        [key: string]: boolean | string | number | null;
+        [key: string]: any;
     }): void;
     getWorkerAutomation(): any[];
     getWorkerJobclasses(): any[] | null;
@@ -47,4 +51,5 @@ export declare class QueueWorkerCommand extends ConsoleCommand {
     getNextJobNumber(connection: any): Promise<number>;
     checkStop(): boolean;
     run(): Promise<void>;
+    private runSlot;
 }

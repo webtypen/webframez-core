@@ -82,6 +82,10 @@ class BaseQueueJob {
         this.currentLog += temp + "\n";
         return this;
     }
+    /** Return only after persisting a resumable boundary during cooperative worker shutdown. */
+    handoff() {
+        return { __queue_handoff: true };
+    }
     getLog() {
         return this.currentLog && this.currentLog.trim() !== "" ? this.currentLog : null;
     }

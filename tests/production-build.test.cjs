@@ -25,6 +25,8 @@ fs.mkdirSync('node_modules/runtime',{recursive:true});fs.writeFileSync('node_mod
     await fs.writeFile(path.join(root,'pnpm-lock.yaml'),"lockfileVersion: '9.0'\npackages:\n  get-caller-file: 2.0.5\n");
     await fs.mkdir(path.join(root,'node_modules/dev'),{recursive:true});
     await fs.writeFile(path.join(root,'node_modules/dev/keep'),'development');
+    await fs.mkdir(path.join(root, 'patches'));
+    await fs.writeFile(path.join(root, 'patches/runtime.patch'), 'first version');
     await buildProductionDependencies(root,'build');
     const caches=path.join(root,'.webframez-cache/production');
     const cache=path.join(caches,(await fs.readdir(caches))[0]);
@@ -33,6 +35,11 @@ fs.mkdirSync('node_modules/runtime',{recursive:true});fs.writeFileSync('node_mod
     assert.equal(await fs.readFile(path.join(root,'build/node_modules/runtime/retained'),'utf8'),'warm');
     await assert.rejects(fs.access(path.join(root,'build/node_modules/dev')),{code:'ENOENT'});
     assert.equal(await fs.readFile(path.join(root,'node_modules/dev/keep'),'utf8'),'development');
+    assert.equal(await fs.readFile(path.join(cache, 'patches/runtime.patch'), 'utf8'), 'first version');
+    await fs.writeFile(path.join(root, 'patches/runtime.patch'), 'second version');
+    await buildProductionDependencies(root, 'build');
+    assert.equal(await fs.readFile(path.join(cache, 'patches/runtime.patch'), 'utf8'), 'second version');
+    await assert.rejects(fs.access(path.join(root, 'build/node_modules/runtime/retained')), { code: 'ENOENT' });
     manifest.version='1.0.1';await fs.writeFile(path.join(root,'package.json'),JSON.stringify(manifest));
     await buildProductionDependencies(root,'build');
     await assert.rejects(fs.access(path.join(root,'build/node_modules/runtime/retained')),{code:'ENOENT'});

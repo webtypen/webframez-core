@@ -1,3 +1,5 @@
+import set from "lodash/set";
+import { ModelPersistence } from "./ModelPersistence";
 import { DBConnection } from "./DBConnection";
 import { QueryBuilder } from "./QueryBuilder";
 
@@ -311,6 +313,31 @@ export class Model {
      * @returns Model
      */
     async save() {
+        if (ModelPersistence.observes(this.constructor as any)) {
+            const before = await ModelPersistence.load(this.constructor as any, this[this.__primaryKey]);
+            const own = this.getModelData() as any;
+            const parent = ModelPersistence.current();
+            const nested = parent?.phase === "write" && parent.model === this.constructor && String(parent.after?.[this.__primaryKey]) === String(this[this.__primaryKey]);
+            if (!nested && before && own.__referenceRevision && own.__referenceRevision !== before.__referenceRevision) {
+                throw Object.assign(new Error("Datensatz wurde zwischenzeitlich geändert."), { status: 409, statusCode: 409 });
+            }
+            const after = { ...ModelPersistence.snapshot(before || {}), ...own };
+            return ModelPersistence.run({ model: this.constructor as any, action: "save", before, after }, async context => {
+                const db = await DBConnection.getDocumentStore(this.__connection);
+                let result;
+                if (before) {
+                    result = await db.collection(this.__table).updateOne(
+                        { [this.__primaryKey]: before[this.__primaryKey], ...context.conditions }, { $set: context.after },
+                    );
+                    if (!result.matchedCount) throw Object.assign(new Error("Datensatz wurde zwischenzeitlich geändert."), { status: 409 });
+                } else {
+                    result = await db.collection(this.__table).insertOne(context.after);
+                    context.after[this.__primaryKey] = result.insertedId;
+                }
+                Object.assign(this, context.after);
+                return this;
+            });
+        }
         let status = null;
         if (this[this.__primaryKey] !== undefined && this[this.__primaryKey]) {
             // Update
@@ -341,6 +368,20 @@ export class Model {
      * @returns Model
      */
     async update(updateData: { [key: string]: any }) {
+        if (ModelPersistence.observes(this.constructor as any)) {
+            const before = await ModelPersistence.load(this.constructor as any, this[this.__primaryKey]);
+            if (!before) throw new Error("Datensatz nicht gefunden.");
+            const after = ModelPersistence.snapshot(before);
+            for (const [key, value] of Object.entries(updateData)) set(after, key, value);
+            await ModelPersistence.run({ model: this.constructor as any, action: "save", before, after }, async context => {
+                const db = await DBConnection.getDocumentStore(this.__connection);
+                const result = await db.collection(this.__table).updateOne(
+                    { [this.__primaryKey]: before[this.__primaryKey], ...context.conditions }, { $set: context.after },
+                );
+                if (!result.matchedCount) throw Object.assign(new Error("Datensatz wurde zwischenzeitlich geändert."), { status: 409 });
+            });
+            return;
+        }
         if (!this[this.__primaryKey]) {
             throw new Error("Missing primary-key-value for update ...");
         }
@@ -359,6 +400,17 @@ export class Model {
      * @returns boolean
      */
     async delete() {
+        if (ModelPersistence.observes(this.constructor as any)) {
+            const before = await ModelPersistence.load(this.constructor as any, this[this.__primaryKey]);
+            if (!before) return false;
+            await ModelPersistence.run({ model: this.constructor as any, action: "delete", before, after: null }, async context => {
+                const db = await DBConnection.getDocumentStore(this.__connection);
+                const result = await db.collection(this.__table).deleteOne({ [this.__primaryKey]: before[this.__primaryKey], ...context.conditions });
+                if (!result.deletedCount) throw Object.assign(new Error("Datensatz wurde zwischenzeitlich geändert."), { status: 409 });
+            });
+            this.__is_deleted = true;
+            return true;
+        }
         if (!this[this.__primaryKey]) {
             return false;
         }

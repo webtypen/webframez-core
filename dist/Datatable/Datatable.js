@@ -28,6 +28,8 @@ const moment_1 = __importDefault(require("moment"));
 const DBConnection_1 = require("../Database/DBConnection");
 const NumericFunctions_1 = require("../Functions/NumericFunctions");
 const DatatableColumnPreferences_1 = require("./DatatableColumnPreferences");
+const DatatableDateFilter_1 = require("./DatatableDateFilter");
+const DatatableDateTimeFilter_1 = require("./DatatableDateTimeFilter");
 const DatatablePreferencesStore_1 = require("./DatatablePreferencesStore");
 class Datatable {
     constructor() {
@@ -638,6 +640,7 @@ class Datatable {
         return value;
     }
     getFilterMatch(req, searchOrFilter) {
+        var _a;
         return __awaiter(this, void 0, void 0, function* () {
             if (!searchOrFilter || Object.keys(searchOrFilter).length < 1) {
                 return {};
@@ -670,15 +673,39 @@ class Datatable {
                 }
                 // Handle type
                 const tempType = filterEl && filterEl.type ? filterEl.type : entryType;
+                const mappingKey = ((_a = filterEl === null || filterEl === void 0 ? void 0 : filterEl.mapping) === null || _a === void 0 ? void 0 : _a.trim()) ? filterEl.mapping : key;
+                const withTime = tempType === "datetime" || tempType === "datetime-range";
+                const dateMatch = withTime
+                    ? (0, DatatableDateTimeFilter_1.datatableDateTimeFilterMatch)(operator, valueClean, (filterEl === null || filterEl === void 0 ? void 0 : filterEl.cast) === "date", filterEl === null || filterEl === void 0 ? void 0 : filterEl.timezone)
+                    : (0, DatatableDateFilter_1.datatableDateFilterMatch)(tempType, operator, valueClean, (filterEl === null || filterEl === void 0 ? void 0 : filterEl.cast) === "date");
+                if (dateMatch === undefined)
+                    continue;
+                if (dateMatch !== null && typeof dateMatch === "object") {
+                    if ((withTime || operator === "between" && typeof valueClean === "object") && typeof (filterEl === null || filterEl === void 0 ? void 0 : filterEl.cast) === "function") {
+                        const upper = "$lte" in dateMatch ? "$lte" : "$lt";
+                        const start = yield filterEl.cast(dateMatch.$gte, entry, req);
+                        const end = yield filterEl.cast("$lte" in dateMatch ? dateMatch.$lte : dateMatch.$lt, entry, req);
+                        if (start !== undefined && end !== undefined)
+                            out[mappingKey] = { $gte: start, [upper]: end };
+                    }
+                    else {
+                        out[mappingKey] = dateMatch;
+                    }
+                    continue;
+                }
+                if (typeof dateMatch === "string" && typeof valueClean === "string" && tempType !== "date") {
+                    out[mappingKey] = dateMatch;
+                    continue;
+                }
                 // Handle integer/float range
                 if ((tempType === "integer-range" ||
                     tempType === "currency" ||
                     tempType === "float-range" ||
                     tempType === "date-range" ||
                     tempType === "daterange") &&
-                    valueClean !== undefined &&
-                    valueClean.toString().trim() !== "") {
-                    const mappingKey = filterEl && filterEl.mapping && filterEl.mapping.trim() !== "" ? filterEl.mapping : key;
+                    dateMatch === null &&
+                    typeof valueClean === "string" &&
+                    valueClean.trim() !== "") {
                     const cleanVal = (val) => {
                         return tempType === "float-range" || tempType === "currency"
                             ? parseFloat(val.toString().replace(",", "."))
@@ -795,8 +822,11 @@ class Datatable {
                         }
                         break;
                 }
-                if (tempType === "date") {
-                    value = value.date1;
+                if (dateMatch !== null) {
+                    value = dateMatch;
+                }
+                else if (tempType === "date") {
+                    value = value === null || value === void 0 ? void 0 : value.date1;
                 }
                 if (value !== undefined && filterEl && filterEl.cast) {
                     if (typeof filterEl.cast === "function") {
@@ -824,7 +854,7 @@ class Datatable {
                     }
                 }
                 if (value !== undefined) {
-                    out[filterEl && filterEl.mapping && filterEl.mapping.trim() !== "" ? filterEl.mapping : key] = value;
+                    out[mappingKey] = value;
                 }
             }
             return out;

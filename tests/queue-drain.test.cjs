@@ -100,3 +100,86 @@ test("concurrent schedulers insert one automation occurrence", async t => {
     await Promise.all([first.runAutomation(), second.runAutomation()]);
     assert.equal(jobs.size, 1);
 });
+
+test("managed concurrency bounds active jobs and drains all isolated contexts", async t => {
+    const { QueueExecutionContext } = require('../dist');
+    const releases = [], signals = [], contexts = [];
+    let claims = 0, full;
+    const started = new Promise(resolve => { full = resolve; });
+    const { command, state } = worker(t, {
+        findOneAndUpdate: async () => ({ _id: `job-${++claims}`, number: claims, jobclass: 'Parallel', execution_context: { tenant: claims } }),
+        updateOne: async () => ({}),
+    });
+    t.mock.method(Config, 'get', () => ({ is_active: true, concurrency: 2 }));
+    command.jobTypes.Parallel = class {
+        async handle() {
+            signals.push(QueueExecutionContext.drainSignal);
+            const before = QueueExecutionContext.capture();
+            await new Promise(resolve => { releases.push(resolve); if (releases.length === 2) full(); });
+            contexts.push([before.tenant, QueueExecutionContext.capture().tenant]);
+        }
+        getLog() { return null; }
+    };
+    const running = command.handle();
+    await started;
+    assert.equal(state().active_count, 2);
+    assert.equal(claims, 2);
+    command.requestStop();
+    assert.ok(signals.every(signal => signal.aborted));
+    releases[0]();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(state().active_count, 1);
+    assert.equal(state().status, 'draining');
+    releases[1]();
+    await running;
+    assert.equal(claims, 2);
+    assert.deepEqual(contexts, [[1, 1], [2, 2]]);
+    assert.equal(state().active_count, 0);
+});
+
+test("repeated cooperative handoffs record each successor without exhausting attempts", async t => {
+    const { BaseQueueJob, QueueExecutionContext } = require('../dist');
+    const row = { _id: 'long-job', number: 1, jobclass: 'CheckpointJob', status: 'pending', attempts_made: 3 };
+    const collection = {
+        findOneAndUpdate: async () => {
+            if (row.status !== 'pending') return null;
+            row.status = 'running'; return structuredClone(row);
+        },
+        updateOne: async (_filter, update) => { Object.assign(row, structuredClone(update.$set)); return { matchedCount: 1 }; },
+    };
+    for (let generation = 0; generation < 3; generation++) {
+        const { command } = worker(t, collection);
+        command.jobTypes.CheckpointJob = class extends BaseQueueJob {
+            async handle() {
+                command.requestStop();
+                assert.equal(QueueExecutionContext.drainSignal.aborted, true);
+                return generation < 2 ? this.handoff() : undefined;
+            }
+        };
+        await command.handle();
+        assert.equal(row.status, generation < 2 ? 'pending' : 'finished');
+        assert.equal(row.failed_attempts, 0);
+        assert.equal(row.attempts_made, generation < 2 ? 3 : 4);
+    }
+    assert.equal(row.handoff_count, 2);
+    assert.deepEqual(row.handoffs.map(item => item.sequence), [1, 2]);
+    assert.equal(row.handoffs[0].to.generation, row.handoffs[1].from.generation);
+    assert.notEqual(row.handoffs[0].from.generation, row.handoffs[0].to.generation);
+    assert.notEqual(row.handoffs[1].from.generation, row.handoffs[1].to.generation);
+    assert.ok(row.handoffs.every(item => item.resumed_at >= item.requested_at));
+    assert.deepEqual(row.executions.map(item => item.status), ['finished', 'handed_off', 'handed_off']);
+});
+
+test("capacity rejects invalid limits and pauses admission under CPU or memory pressure", t => {
+    const { QueueWorkerCapacity } = require('../dist/Queue/QueueWorkerCapacity');
+    for (const concurrency of [0, -1, 1.5, 33, Infinity]) assert.throws(() => QueueWorkerCapacity.validate({ concurrency }));
+    assert.throws(() => QueueWorkerCapacity.validate({ maxMemoryMB: 0 }));
+    assert.throws(() => QueueWorkerCapacity.validate({ maxLoadPerCpu: NaN }));
+    t.mock.method(os, 'loadavg', () => [8, 8, 8]);
+    t.mock.method(os, 'cpus', () => [{}, {}, {}, {}]);
+    assert.equal(QueueWorkerCapacity.available({ maxLoadPerCpu: 1 }), false);
+    assert.equal(QueueWorkerCapacity.available({ maxLoadPerCpu: 3 }), true);
+    t.mock.method(process, 'memoryUsage', () => ({ rss: 256 * 1024 * 1024 }));
+    assert.equal(QueueWorkerCapacity.available({ maxMemoryMB: 128 }), false);
+    assert.equal(QueueWorkerCapacity.available({ maxMemoryMB: 512 }), true);
+});

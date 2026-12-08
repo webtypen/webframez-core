@@ -82,3 +82,4 @@ export { DataBuilderRouteOptions } from "./DataBuilder/DataBuilderRoute";
 export { LegacyFieldTypeAdapter } from "./DataBuilder/LegacyFieldTypeAdapter";
 export { defaultFormFields } from "./DataBuilder/formScope";
 export * from "./Queue/QueueExecutionContext";
+export * from "./Database/ModelPersistence";

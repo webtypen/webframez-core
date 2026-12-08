@@ -14,6 +14,10 @@ export type DataBuilderSchema = {
     collection?: string;
     primaryKey?: string;
     primaryKeyPlain?: boolean;
+    /** Optional atomic model persistence; null retains the standard document write. */
+    saveHandler?: (element: any, req: Request) => Promise<{
+        id: any;
+    } | null>;
     beforeSave?: any;
     afterSave?: any;
     beforeDelete?: any;
@@ -72,6 +76,8 @@ export type DataBuilderForm = {
     [key: string]: any;
 };
 export type DataBuilderType = {
+    /** Server-only identity for optional model persistence observers. */
+    model?: new (...args: any[]) => any;
     key: string;
     singular: string;
     plural: string;

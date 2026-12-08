@@ -35,5 +35,9 @@ export declare class AuthMembership {
     constructor(options: AuthMembershipOptions);
     private matches;
     matchesEnvironment(resource: Model, environment: string | null): boolean;
+    /** List only resources referenced by the user's configured membership bindings.
+     * Reuse find() for fresh authorization; enumeration is never an authorization cache.
+     */
+    resources<TMembership extends Model = Model, TResource extends Model = Model>(user: Model, Resource: typeof Model): Promise<AuthMembershipContext<TMembership, TResource>[]>;
     find<TMembership extends Model = Model>(user: Model, resource: Model): Promise<TMembership | null>;
 }

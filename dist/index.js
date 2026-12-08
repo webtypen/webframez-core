@@ -103,3 +103,4 @@ Object.defineProperty(exports, "LegacyFieldTypeAdapter", { enumerable: true, get
 var formScope_1 = require("./DataBuilder/formScope");
 Object.defineProperty(exports, "defaultFormFields", { enumerable: true, get: function () { return formScope_1.defaultFormFields; } });
 __exportStar(require("./Queue/QueueExecutionContext"), exports);
+__exportStar(require("./Database/ModelPersistence"), exports);

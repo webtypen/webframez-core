@@ -15,6 +15,8 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.QueueWorkerCommand = void 0;
 const QueueExecutionContext_1 = require("../Queue/QueueExecutionContext");
 const fs_1 = __importDefault(require("fs"));
+const QueueHandoff_1 = require("../Queue/QueueHandoff");
+const QueueWorkerCapacity_1 = require("../Queue/QueueWorkerCapacity");
 const crypto_1 = __importDefault(require("crypto"));
 const path_1 = __importDefault(require("path"));
 const moment_timezone_1 = __importDefault(require("moment-timezone"));
@@ -45,6 +47,9 @@ class QueueWorkerCommand extends ConsoleCommand_1.ConsoleCommand {
         this.workerHadError = false;
         this.lastAutomationCheckAt = null;
         this.stopping = false;
+        this.drain = new AbortController();
+        this.generation = crypto_1.default.randomUUID();
+        this.activeJobs = new Map();
         this.automationRun = null;
         this.runtimeState = {};
         this.wakeWaiters = new Set();
@@ -53,6 +58,7 @@ class QueueWorkerCommand extends ConsoleCommand_1.ConsoleCommand {
         this.jobsExecuted = 0;
         this.jobsSucceeded = 0;
         this.jobsFailed = 0;
+        this.jobsHandedOff = 0;
         this.lastJob = null;
     }
     get workerInstanceKey() {
@@ -63,6 +69,7 @@ class QueueWorkerCommand extends ConsoleCommand_1.ConsoleCommand {
     }
     requestStop() {
         this.stopping = true;
+        this.drain.abort();
         try {
             this.updateWorkerStatus({ status: "draining", status_at: new Date().toISOString() });
         }
@@ -74,7 +81,8 @@ class QueueWorkerCommand extends ConsoleCommand_1.ConsoleCommand {
             wake();
     }
     publishRuntimeState(values) {
-        this.runtimeState = Object.assign(Object.assign(Object.assign({}, this.runtimeState), values), { pid: process.pid, worker: this.workerKey });
+        var _a, _b;
+        this.runtimeState = Object.assign(Object.assign(Object.assign({}, this.runtimeState), values), { pid: process.pid, worker: this.workerKey, protocol: "queue.handoff.v1", concurrency: (_b = (_a = this.workerConfig) === null || _a === void 0 ? void 0 : _a.concurrency) !== null && _b !== void 0 ? _b : 1, handoffs_completed: this.jobsHandedOff });
         const target = process.env.WEBFRAMEZ_QUEUE_STATE_FILE;
         if (!target)
             return;
@@ -151,6 +159,7 @@ class QueueWorkerCommand extends ConsoleCommand_1.ConsoleCommand {
                 this.workerHadError = true;
                 return;
             }
+            QueueWorkerCapacity_1.QueueWorkerCapacity.validate(this.workerConfig);
             this.workerKey = workerKey;
             this.startTime = (0, moment_timezone_1.default)().tz(this.workerConfig.timezone ? this.workerConfig.timezone : "Europe/Berlin");
             if (!this.init()) {
@@ -340,6 +349,11 @@ class QueueWorkerCommand extends ConsoleCommand_1.ConsoleCommand {
         });
     }
     updateWorkerStatus(values) {
+        var _a, _b, _c, _d;
+        const jobs = [...this.activeJobs.values()];
+        values = Object.assign(Object.assign({}, values), { active_jobs: jobs, active_count: jobs.length, current_job: (_b = (_a = jobs[0]) === null || _a === void 0 ? void 0 : _a.id) !== null && _b !== void 0 ? _b : null, current_job_number: (_d = (_c = jobs[0]) === null || _c === void 0 ? void 0 : _c.number) !== null && _d !== void 0 ? _d : null });
+        if (jobs.length && values.status === "waiting")
+            values.status = "running";
         if (this.stopping && values.status !== "stopped")
             values = Object.assign(Object.assign({}, values), { status: "draining" });
         this.publishRuntimeState(values);
@@ -524,20 +538,44 @@ class QueueWorkerCommand extends ConsoleCommand_1.ConsoleCommand {
             if (this.autorestart) {
                 fs_1.default.writeFileSync(path_1.default.join((0, FileFunctions_1.storageDir)(), "queue", this.workerKey + ".stop-autorestart"), JSON.stringify({ date: new Date() }));
             }
+            this.requestStop();
             return true;
         }
         return false;
     }
     run() {
+        var _a;
         return __awaiter(this, void 0, void 0, function* () {
             const connection = yield DBConnection_1.DBConnection.getConnection();
             this.updateWorkerStatus({ status: "waiting", current_job: null });
+            QueueWorkerCapacity_1.QueueWorkerCapacity.validate(this.workerConfig);
             this.automationRun = this.runAutomation();
+            const monitor = setInterval(() => this.checkStop(), 1000);
+            try {
+                const slots = Array.from({ length: (_a = this.workerConfig.concurrency) !== null && _a !== void 0 ? _a : 1 }, () => QueueExecutionContext_1.QueueExecutionContext.withDrainSignal(this.drain.signal, () => this.runSlot(connection))
+                    .catch(error => { this.requestStop(); throw error; }));
+                // Never exit while another slot is still persisting its outcome.
+                const results = yield Promise.allSettled(slots);
+                const failed = results.find(result => result.status === "rejected");
+                if (failed)
+                    throw failed.reason;
+            }
+            finally {
+                clearInterval(monitor);
+            }
+        });
+    }
+    runSlot(connection) {
+        return __awaiter(this, void 0, void 0, function* () {
             while (true) {
                 const now = (0, moment_timezone_1.default)().tz(this.workerConfig.timezone ? this.workerConfig.timezone : "Europe/Berlin");
                 if (this.checkStop()) {
                     this.log(`Worker ${this.workerKey} received stop signal.`);
                     break;
+                }
+                if (!QueueWorkerCapacity_1.QueueWorkerCapacity.available(this.workerConfig)) {
+                    yield this.wait(1000);
+                    continue;
                 }
                 const executionKey = (0, moment_timezone_1.default)()
                     .tz(this.workerConfig.timezone ? this.workerConfig.timezone : "Europe/Berlin")
@@ -584,258 +622,283 @@ class QueueWorkerCommand extends ConsoleCommand_1.ConsoleCommand {
                     }
                     continue;
                 }
-                this.log(`Start Job #${job.number} - ${job.jobclass}` +
-                    (job.automation_execution
-                        ? ` (${job.automation_execution.type}: ${job.automation_execution.value}${job.automation_execution.identifier ? " - " + job.automation_execution.identifier : ""})`
-                        : ""));
-                const startedAt = new Date();
-                this.updateWorkerStatus({
-                    status: "running",
-                    status_at: new Date().toISOString(),
-                    current_job: job._id.toString(),
-                    current_job_number: job.number,
-                });
-                const previousAttempts = QueueRetryPolicy_1.QueueRetryPolicy.attempts(job);
-                const previousFailures = QueueRetryPolicy_1.QueueRetryPolicy.failures(job);
-                job.first_started_at = QueueRetryPolicy_1.QueueRetryPolicy.startedAt(job, startedAt);
-                job.attempts_made = previousAttempts + 1;
-                job.failed_attempts = previousFailures;
-                job.executions = [
-                    { key: executionKey, worker: this.workerKey, status: "running", started_at: startedAt },
-                    ...(job.executions && job.executions.length > 0 ? job.executions : []),
-                ];
-                yield DBConnection_1.DBConnection.documentStore(connection)
-                    .collection("queue_jobs")
-                    .updateOne({ _id: job._id }, {
-                    $set: {
-                        started_at: startedAt,
-                        ended_at: null,
-                        first_started_at: job.first_started_at,
-                        attempts_made: job.attempts_made,
-                        failed_attempts: job.failed_attempts,
-                        executions: job.executions,
-                    },
-                });
-                this.currentJob = {
-                    _id: job._id.toString(),
-                    execution_key: executionKey,
-                    started_at: startedAt,
-                    job_executions_count: job.executions.length,
-                };
-                let retryPolicy = null;
-                let jobInstance = null;
-                let jobNotification = null;
-                const jobType = this.jobTypes && this.jobTypes[job.jobclass] ? this.jobTypes[job.jobclass] : null;
-                const jobOperationId = WebframezHooks_1.WebframezHooks.createOperationId("job");
-                yield ErrorHandler_1.ErrorHandler.withContext({ scope: "job", operationId: jobOperationId, job: { id: String(job._id), number: job.number, jobclass: job.jobclass, worker: this.workerKey, instance: process.env.WEBFRAMEZ_QUEUE_INSTANCE, attempt: job.attempts_made } }, () => __awaiter(this, void 0, void 0, function* () {
-                    var _a;
-                    yield WebframezHooks_1.WebframezHooks.emit("queue.job.start", {
-                        operationId: jobOperationId,
-                        parentOperationId: this.workerOperationId,
-                        name: job.jobclass,
-                        attributes: {
-                            "webframez.queue.job": job.jobclass,
-                            "webframez.queue.worker": this.workerKey,
+                this.activeJobs.set(String(job._id), { id: String(job._id), number: job.number });
+                try {
+                    this.log(`Start Job #${job.number} - ${job.jobclass}` +
+                        (job.automation_execution
+                            ? ` (${job.automation_execution.type}: ${job.automation_execution.value}${job.automation_execution.identifier ? " - " + job.automation_execution.identifier : ""})`
+                            : ""));
+                    const startedAt = new Date();
+                    this.updateWorkerStatus({
+                        status: "running",
+                        status_at: new Date().toISOString(),
+                        current_job: job._id.toString(),
+                        current_job_number: job.number,
+                    });
+                    const owner = { worker: this.workerKey, instance: this.workerInstanceKey, pid: process.pid, generation: this.generation };
+                    job.handoffs = QueueHandoff_1.QueueHandoff.resume(job.handoffs, owner, startedAt);
+                    const previousAttempts = QueueRetryPolicy_1.QueueRetryPolicy.attempts(job);
+                    const previousFailures = QueueRetryPolicy_1.QueueRetryPolicy.failures(job);
+                    job.first_started_at = QueueRetryPolicy_1.QueueRetryPolicy.startedAt(job, startedAt);
+                    job.attempts_made = previousAttempts + 1;
+                    job.failed_attempts = previousFailures;
+                    job.executions = [
+                        { key: executionKey, worker: this.workerKey, owner, status: "running", started_at: startedAt },
+                        ...(job.executions && job.executions.length > 0 ? job.executions : []),
+                    ];
+                    yield DBConnection_1.DBConnection.documentStore(connection)
+                        .collection("queue_jobs")
+                        .updateOne({ _id: job._id }, {
+                        $set: {
+                            started_at: startedAt,
+                            ended_at: null,
+                            first_started_at: job.first_started_at,
+                            attempts_made: job.attempts_made,
+                            failed_attempts: job.failed_attempts,
+                            executions: job.executions,
+                            handoffs: job.handoffs,
                         },
                     });
-                    try {
-                        jobInstance = jobType ? new jobType() : null;
-                        retryPolicy = QueueRetryPolicy_1.QueueRetryPolicy.resolve(job.jobclass, jobType, yield ((_a = jobInstance === null || jobInstance === void 0 ? void 0 : jobInstance.retryPolicy) === null || _a === void 0 ? void 0 : _a.call(jobInstance, job)));
-                        if (job.retry_exhaustion_attempts)
-                            throw new QueueRetryLimitError_1.QueueRetryLimitError("Retry exhaustion finalization pending.");
-                        QueueRetryPolicy_1.QueueRetryPolicy.assertCanRun(retryPolicy, job, previousAttempts, startedAt);
-                        if (job.notification_queue_job) {
-                            if (!job._notification) {
-                                throw new Error(`Notification queue-job '${job._id.toString()}' has no _notification reference.`);
-                            }
-                            jobNotification = yield NotificationService_1.NotificationService.getNotification(job._notification);
-                            const targetContext = yield NotificationService_1.NotificationService.resolveTarget({
-                                target: jobNotification.target,
-                                target_id: jobNotification.target_id,
-                            });
-                            if (!(targetContext === null || targetContext === void 0 ? void 0 : targetContext.targetModel)) {
-                                throw new Error(`Notification queue-job '${job._id.toString()}' references a missing target.`);
-                            }
-                            NotificationService_1.NotificationService.attachTargetModel(jobNotification, targetContext.targetModel);
-                            job.notification = jobNotification;
-                            yield NotificationService_1.NotificationService.setChangingStatus(jobNotification, "running");
-                        }
-                        if (!jobType) {
-                            throw new Error(`QueueError: Invalid job-type ${job.jobclass}`);
-                        }
-                        const result = yield ErrorHandler_1.ErrorHandler.withContext({ scope: "job", operationId: jobOperationId, job: { id: String(job._id), number: job.number, jobclass: job.jobclass, worker: this.workerKey, instance: process.env.WEBFRAMEZ_QUEUE_INSTANCE, attempt: job.attempts_made } }, () => QueueExecutionContext_1.QueueExecutionContext.run(job.execution_context, () => jobInstance.handle(job)));
-                        const endedAt = new Date();
-                        job.status = "finished";
-                        job.ended_at = endedAt;
-                        job.executions[0].status = "finished";
-                        job.executions[0].ended_at = endedAt;
-                        job.executions[0].log = jobInstance.getLog();
-                        job.executions[0].duration_ms = (0, moment_timezone_1.default)().diff((0, moment_timezone_1.default)(startedAt), "milliseconds");
-                        if (result && typeof result === "object" && result.__execute_again) {
-                            job.status = "pending";
-                            job.ended_at = null;
-                            job.not_before = QueueRetryPolicy_1.QueueRetryPolicy.rescheduleAt(retryPolicy, job, job.attempts_made, result.__execute_again, endedAt);
-                        }
-                        if (jobNotification) {
-                            yield NotificationService_1.NotificationService.setChangingStatus(jobNotification, job.status === "pending" ? "pending" : "success");
-                        }
-                        yield DBConnection_1.DBConnection.documentStore(connection)
-                            .collection("queue_jobs")
-                            .updateOne({ _id: job._id }, {
-                            $set: {
-                                status: job.status,
-                                ended_at: job.ended_at,
-                                not_before: job.status === "pending" ? job.not_before : null,
-                                executions: [...job.executions],
-                            },
-                        });
-                        this.jobsSucceeded++;
-                        yield WebframezHooks_1.WebframezHooks.emit("queue.job.end", {
+                    this.currentJob = {
+                        _id: job._id.toString(),
+                        execution_key: executionKey,
+                        started_at: startedAt,
+                        job_executions_count: job.executions.length,
+                    };
+                    let retryPolicy = null;
+                    let jobInstance = null;
+                    let jobNotification = null;
+                    const jobType = this.jobTypes && this.jobTypes[job.jobclass] ? this.jobTypes[job.jobclass] : null;
+                    const jobOperationId = WebframezHooks_1.WebframezHooks.createOperationId("job");
+                    yield ErrorHandler_1.ErrorHandler.withContext({ scope: "job", operationId: jobOperationId, job: { id: String(job._id), number: job.number, jobclass: job.jobclass, worker: this.workerKey, instance: process.env.WEBFRAMEZ_QUEUE_INSTANCE, attempt: job.attempts_made } }, () => __awaiter(this, void 0, void 0, function* () {
+                        var _a;
+                        yield WebframezHooks_1.WebframezHooks.emit("queue.job.start", {
                             operationId: jobOperationId,
                             parentOperationId: this.workerOperationId,
                             name: job.jobclass,
-                            status: "ok",
-                            attributes: {
-                                "webframez.queue.job": job.jobclass,
-                                "webframez.queue.worker": this.workerKey,
-                                "webframez.queue.job.status": job.status,
-                            },
-                        });
-                        this.log(`Finished Job #${job.number} - ${job.jobclass} - ${(job.executions[0].duration_ms / 1000).toFixed(2)}s`);
-                    }
-                    catch (e) {
-                        yield WebframezHooks_1.WebframezHooks.emit("queue.job.error", {
-                            operationId: jobOperationId,
-                            parentOperationId: this.workerOperationId,
-                            name: job.jobclass,
-                            status: "error",
-                            error: e,
                             attributes: {
                                 "webframez.queue.job": job.jobclass,
                                 "webframez.queue.worker": this.workerKey,
                             },
                         });
-                        const errorMessage = e instanceof Error ? e.stack || e.message : String(e);
-                        const endedAt = new Date();
-                        job.failed_attempts = previousFailures + 1;
-                        let retryAt = retryPolicy
-                            ? QueueRetryPolicy_1.QueueRetryPolicy.retryAt(retryPolicy, job, job.attempts_made, job.failed_attempts, e, endedAt)
-                            : null;
-                        let recovered = false;
-                        const exhausted = retryPolicy && (e instanceof QueueRetryLimitError_1.QueueRetryLimitError
-                            || retryPolicy.retryOn !== "never" && (e === null || e === void 0 ? void 0 : e.retryable) !== false && (retryPolicy.retryOn === "all" || (e === null || e === void 0 ? void 0 : e.retryable) === true)
-                                && !retryAt);
-                        if (exhausted && (jobInstance === null || jobInstance === void 0 ? void 0 : jobInstance.onRetryExhausted) && (job.retry_exhaustion_attempts || 0) < retryPolicy.maxFinalizationAttempts) {
-                            job.retry_exhaustion_attempts = (job.retry_exhaustion_attempts || 0) + 1;
-                            try {
-                                recovered = (yield QueueExecutionContext_1.QueueExecutionContext.run(job.execution_context, () => jobInstance.onRetryExhausted(job, e))) === "finished";
-                                job.retry_exhaustion_error = null;
-                            }
-                            catch (finalizationError) {
-                                if ((finalizationError === null || finalizationError === void 0 ? void 0 : finalizationError.retryable) !== false && job.retry_exhaustion_attempts < retryPolicy.maxFinalizationAttempts) {
-                                    retryAt = new Date(endedAt.getTime() + retryPolicy.delaySeconds * 1000);
+                        try {
+                            jobInstance = jobType ? new jobType() : null;
+                            retryPolicy = QueueRetryPolicy_1.QueueRetryPolicy.resolve(job.jobclass, jobType, yield ((_a = jobInstance === null || jobInstance === void 0 ? void 0 : jobInstance.retryPolicy) === null || _a === void 0 ? void 0 : _a.call(jobInstance, job)));
+                            if (job.retry_exhaustion_attempts)
+                                throw new QueueRetryLimitError_1.QueueRetryLimitError("Retry exhaustion finalization pending.");
+                            QueueRetryPolicy_1.QueueRetryPolicy.assertCanRun(retryPolicy, job, previousAttempts, startedAt);
+                            if (job.notification_queue_job) {
+                                if (!job._notification) {
+                                    throw new Error(`Notification queue-job '${job._id.toString()}' has no _notification reference.`);
                                 }
-                                job.retry_exhaustion_error = finalizationError instanceof Error ? finalizationError.message : "Queue exhaustion finalization failed.";
-                                yield ErrorHandler_1.ErrorHandler.report(finalizationError, { scope: "job", source: "queue.retry.exhausted", job: { number: job.number, jobclass: job.jobclass } });
-                            }
-                        }
-                        yield ErrorHandler_1.ErrorHandler.report(e, {
-                            scope: "job",
-                            source: "queue.worker.job.handle",
-                            job: {
-                                id: job && job._id ? job._id.toString() : undefined,
-                                number: job && job.number ? job.number : undefined,
-                                jobclass: job && job.jobclass ? job.jobclass : undefined,
-                                worker: this.workerKey,
-                                instance: process.env.WEBFRAMEZ_QUEUE_INSTANCE,
-                                attempt: job.attempts_made,
-                                status: recovered ? "finished" : retryAt ? "pending" : "failed",
-                                retryAt: (retryAt === null || retryAt === void 0 ? void 0 : retryAt.toISOString()) || null,
-                            },
-                            metadata: {
-                                executionKey: executionKey,
-                            },
-                        });
-                        let notificationFailureStatusSaved = false;
-                        if (jobNotification) {
-                            try {
-                                yield NotificationService_1.NotificationService.setChangingStatus(jobNotification, recovered ? "success" : retryAt ? "pending" : "error", recovered ? undefined : errorMessage);
-                                notificationFailureStatusSaved = true;
-                            }
-                            catch (notificationError) {
-                                yield ErrorHandler_1.ErrorHandler.report(notificationError, {
-                                    scope: "job",
-                                    source: "queue.worker.notification.status",
-                                    job: {
-                                        id: job && job._id ? job._id.toString() : undefined,
-                                        number: job && job.number ? job.number : undefined,
-                                        jobclass: job && job.jobclass ? job.jobclass : undefined,
-                                        worker: this.workerKey,
-                                    },
-                                    metadata: {
-                                        notification: job._notification ? job._notification.toString() : null,
-                                    },
+                                jobNotification = yield NotificationService_1.NotificationService.getNotification(job._notification);
+                                const targetContext = yield NotificationService_1.NotificationService.resolveTarget({
+                                    target: jobNotification.target,
+                                    target_id: jobNotification.target_id,
                                 });
-                            }
-                        }
-                        if (!recovered && !retryAt && !notificationFailureStatusSaved && job.notification_queue_job && job._notification) {
-                            try {
-                                const notificationFound = yield NotificationService_1.NotificationService.setQueueJobFailureStatus(job._notification, errorMessage);
-                                if (!notificationFound) {
-                                    throw new Error(`Notification queue-job '${job._id.toString()}' references a missing notification '${job._notification.toString()}'.`);
+                                if (!(targetContext === null || targetContext === void 0 ? void 0 : targetContext.targetModel)) {
+                                    throw new Error(`Notification queue-job '${job._id.toString()}' references a missing target.`);
                                 }
+                                NotificationService_1.NotificationService.attachTargetModel(jobNotification, targetContext.targetModel);
+                                job.notification = jobNotification;
+                                yield NotificationService_1.NotificationService.setChangingStatus(jobNotification, "running");
                             }
-                            catch (notificationError) {
-                                yield ErrorHandler_1.ErrorHandler.report(notificationError, {
-                                    scope: "job",
-                                    source: "queue.worker.notification.status.fallback",
-                                    job: {
-                                        id: job && job._id ? job._id.toString() : undefined,
-                                        number: job && job.number ? job.number : undefined,
-                                        jobclass: job && job.jobclass ? job.jobclass : undefined,
-                                        worker: this.workerKey,
-                                    },
-                                    metadata: {
-                                        notification: job._notification.toString(),
-                                    },
-                                });
+                            if (!jobType) {
+                                throw new Error(`QueueError: Invalid job-type ${job.jobclass}`);
                             }
-                        }
-                        job.status = recovered ? "finished" : retryAt ? "pending" : "failed";
-                        job.ended_at = retryAt ? null : endedAt;
-                        job.not_before = retryAt;
-                        job.executions[0].status = "failed";
-                        job.executions[0].ended_at = endedAt;
-                        job.executions[0].error = errorMessage;
-                        job.executions[0].duration_ms = (0, moment_timezone_1.default)().diff((0, moment_timezone_1.default)(startedAt), "milliseconds");
-                        if (jobInstance) {
+                            const result = yield ErrorHandler_1.ErrorHandler.withContext({ scope: "job", operationId: jobOperationId, job: { id: String(job._id), number: job.number, jobclass: job.jobclass, worker: this.workerKey, instance: process.env.WEBFRAMEZ_QUEUE_INSTANCE, attempt: job.attempts_made } }, () => QueueExecutionContext_1.QueueExecutionContext.run(job.execution_context, () => jobInstance.handle(job)));
+                            const endedAt = new Date();
+                            job.status = "finished";
+                            job.ended_at = endedAt;
+                            job.executions[0].status = "finished";
+                            job.executions[0].ended_at = endedAt;
                             job.executions[0].log = jobInstance.getLog();
+                            job.executions[0].duration_ms = (0, moment_timezone_1.default)().diff((0, moment_timezone_1.default)(startedAt), "milliseconds");
+                            if (result === null || result === void 0 ? void 0 : result.__queue_handoff) {
+                                if (!this.drain.signal.aborted)
+                                    throw new Error("Queue handoff requires a draining worker.");
+                                job.status = "pending";
+                                job.ended_at = null;
+                                job.not_before = endedAt;
+                                job.attempts_made = previousAttempts;
+                                job.executions[0].status = "handed_off";
+                                job.handoffs = QueueHandoff_1.QueueHandoff.release(job.handoffs, owner, endedAt);
+                            }
+                            else if (result && typeof result === "object" && result.__execute_again) {
+                                job.status = "pending";
+                                job.ended_at = null;
+                                job.not_before = QueueRetryPolicy_1.QueueRetryPolicy.rescheduleAt(retryPolicy, job, job.attempts_made, result.__execute_again, endedAt);
+                            }
+                            if (jobNotification) {
+                                yield NotificationService_1.NotificationService.setChangingStatus(jobNotification, job.status === "pending" ? "pending" : "success");
+                            }
+                            yield DBConnection_1.DBConnection.documentStore(connection)
+                                .collection("queue_jobs")
+                                .updateOne({ _id: job._id }, {
+                                $set: {
+                                    status: job.status,
+                                    ended_at: job.ended_at,
+                                    not_before: job.status === "pending" ? job.not_before : null,
+                                    executions: [...job.executions],
+                                    attempts_made: job.attempts_made,
+                                    handoffs: job.handoffs,
+                                    handoff_count: job.handoffs.length,
+                                },
+                            });
+                            this.jobsSucceeded++;
+                            if (result === null || result === void 0 ? void 0 : result.__queue_handoff)
+                                this.jobsHandedOff++;
+                            yield WebframezHooks_1.WebframezHooks.emit("queue.job.end", {
+                                operationId: jobOperationId,
+                                parentOperationId: this.workerOperationId,
+                                name: job.jobclass,
+                                status: "ok",
+                                attributes: {
+                                    "webframez.queue.job": job.jobclass,
+                                    "webframez.queue.worker": this.workerKey,
+                                    "webframez.queue.job.status": job.status,
+                                },
+                            });
+                            this.log(`Finished Job #${job.number} - ${job.jobclass} - ${(job.executions[0].duration_ms / 1000).toFixed(2)}s`);
                         }
-                        yield DBConnection_1.DBConnection.documentStore(connection)
-                            .collection("queue_jobs")
-                            .updateOne({ _id: job._id }, {
-                            $set: {
-                                status: job.status,
-                                ended_at: job.ended_at,
-                                not_before: job.not_before,
-                                failed_attempts: job.failed_attempts,
-                                retry_exhaustion_error: job.retry_exhaustion_error || null,
-                                retry_exhaustion_attempts: job.retry_exhaustion_attempts || 0,
-                                executions: [...job.executions],
-                            },
-                        });
-                        this.jobsFailed++;
-                        this.log(recovered ? `Reconciled Job #${job.number} - ${job.jobclass} at retry exhaustion` : retryAt
-                            ? `Retry Job #${job.number} - ${job.jobclass} at ${retryAt.toISOString()} (attempt ${job.attempts_made}/${retryPolicy.maxAttempts}, error ${job.failed_attempts}/${retryPolicy.maxErrorRetries + 1})`
-                            : `Failed Job #${job.number} - ${job.jobclass} - ${(job.executions[0].duration_ms / 1000).toFixed(2)}s`);
-                    }
-                }));
-                this.jobsExecuted++;
-                this.currentJob = null;
-                this.updateWorkerStatus({
-                    status: "waiting",
-                    last_job: job._id.toString(),
-                });
+                        catch (e) {
+                            yield WebframezHooks_1.WebframezHooks.emit("queue.job.error", {
+                                operationId: jobOperationId,
+                                parentOperationId: this.workerOperationId,
+                                name: job.jobclass,
+                                status: "error",
+                                error: e,
+                                attributes: {
+                                    "webframez.queue.job": job.jobclass,
+                                    "webframez.queue.worker": this.workerKey,
+                                },
+                            });
+                            const errorMessage = e instanceof Error ? e.stack || e.message : String(e);
+                            const endedAt = new Date();
+                            job.failed_attempts = previousFailures + 1;
+                            let retryAt = retryPolicy
+                                ? QueueRetryPolicy_1.QueueRetryPolicy.retryAt(retryPolicy, job, job.attempts_made, job.failed_attempts, e, endedAt)
+                                : null;
+                            let recovered = false;
+                            const exhausted = retryPolicy && (e instanceof QueueRetryLimitError_1.QueueRetryLimitError
+                                || retryPolicy.retryOn !== "never" && (e === null || e === void 0 ? void 0 : e.retryable) !== false && (retryPolicy.retryOn === "all" || (e === null || e === void 0 ? void 0 : e.retryable) === true)
+                                    && !retryAt);
+                            if (exhausted && (jobInstance === null || jobInstance === void 0 ? void 0 : jobInstance.onRetryExhausted) && (job.retry_exhaustion_attempts || 0) < retryPolicy.maxFinalizationAttempts) {
+                                job.retry_exhaustion_attempts = (job.retry_exhaustion_attempts || 0) + 1;
+                                try {
+                                    recovered = (yield QueueExecutionContext_1.QueueExecutionContext.run(job.execution_context, () => jobInstance.onRetryExhausted(job, e))) === "finished";
+                                    job.retry_exhaustion_error = null;
+                                }
+                                catch (finalizationError) {
+                                    if ((finalizationError === null || finalizationError === void 0 ? void 0 : finalizationError.retryable) !== false && job.retry_exhaustion_attempts < retryPolicy.maxFinalizationAttempts) {
+                                        retryAt = new Date(endedAt.getTime() + retryPolicy.delaySeconds * 1000);
+                                    }
+                                    job.retry_exhaustion_error = finalizationError instanceof Error ? finalizationError.message : "Queue exhaustion finalization failed.";
+                                    yield ErrorHandler_1.ErrorHandler.report(finalizationError, { scope: "job", source: "queue.retry.exhausted", job: { number: job.number, jobclass: job.jobclass } });
+                                }
+                            }
+                            yield ErrorHandler_1.ErrorHandler.report(e, {
+                                scope: "job",
+                                source: "queue.worker.job.handle",
+                                job: {
+                                    id: job && job._id ? job._id.toString() : undefined,
+                                    number: job && job.number ? job.number : undefined,
+                                    jobclass: job && job.jobclass ? job.jobclass : undefined,
+                                    worker: this.workerKey,
+                                    instance: process.env.WEBFRAMEZ_QUEUE_INSTANCE,
+                                    attempt: job.attempts_made,
+                                    status: recovered ? "finished" : retryAt ? "pending" : "failed",
+                                    retryAt: (retryAt === null || retryAt === void 0 ? void 0 : retryAt.toISOString()) || null,
+                                },
+                                metadata: {
+                                    executionKey: executionKey,
+                                },
+                            });
+                            let notificationFailureStatusSaved = false;
+                            if (jobNotification) {
+                                try {
+                                    yield NotificationService_1.NotificationService.setChangingStatus(jobNotification, recovered ? "success" : retryAt ? "pending" : "error", recovered ? undefined : errorMessage);
+                                    notificationFailureStatusSaved = true;
+                                }
+                                catch (notificationError) {
+                                    yield ErrorHandler_1.ErrorHandler.report(notificationError, {
+                                        scope: "job",
+                                        source: "queue.worker.notification.status",
+                                        job: {
+                                            id: job && job._id ? job._id.toString() : undefined,
+                                            number: job && job.number ? job.number : undefined,
+                                            jobclass: job && job.jobclass ? job.jobclass : undefined,
+                                            worker: this.workerKey,
+                                        },
+                                        metadata: {
+                                            notification: job._notification ? job._notification.toString() : null,
+                                        },
+                                    });
+                                }
+                            }
+                            if (!recovered && !retryAt && !notificationFailureStatusSaved && job.notification_queue_job && job._notification) {
+                                try {
+                                    const notificationFound = yield NotificationService_1.NotificationService.setQueueJobFailureStatus(job._notification, errorMessage);
+                                    if (!notificationFound) {
+                                        throw new Error(`Notification queue-job '${job._id.toString()}' references a missing notification '${job._notification.toString()}'.`);
+                                    }
+                                }
+                                catch (notificationError) {
+                                    yield ErrorHandler_1.ErrorHandler.report(notificationError, {
+                                        scope: "job",
+                                        source: "queue.worker.notification.status.fallback",
+                                        job: {
+                                            id: job && job._id ? job._id.toString() : undefined,
+                                            number: job && job.number ? job.number : undefined,
+                                            jobclass: job && job.jobclass ? job.jobclass : undefined,
+                                            worker: this.workerKey,
+                                        },
+                                        metadata: {
+                                            notification: job._notification.toString(),
+                                        },
+                                    });
+                                }
+                            }
+                            job.status = recovered ? "finished" : retryAt ? "pending" : "failed";
+                            job.ended_at = retryAt ? null : endedAt;
+                            job.not_before = retryAt;
+                            job.executions[0].status = "failed";
+                            job.executions[0].ended_at = endedAt;
+                            job.executions[0].error = errorMessage;
+                            job.executions[0].duration_ms = (0, moment_timezone_1.default)().diff((0, moment_timezone_1.default)(startedAt), "milliseconds");
+                            if (jobInstance) {
+                                job.executions[0].log = jobInstance.getLog();
+                            }
+                            yield DBConnection_1.DBConnection.documentStore(connection)
+                                .collection("queue_jobs")
+                                .updateOne({ _id: job._id }, {
+                                $set: {
+                                    status: job.status,
+                                    ended_at: job.ended_at,
+                                    not_before: job.not_before,
+                                    failed_attempts: job.failed_attempts,
+                                    retry_exhaustion_error: job.retry_exhaustion_error || null,
+                                    retry_exhaustion_attempts: job.retry_exhaustion_attempts || 0,
+                                    executions: [...job.executions],
+                                },
+                            });
+                            this.jobsFailed++;
+                            this.log(recovered ? `Reconciled Job #${job.number} - ${job.jobclass} at retry exhaustion` : retryAt
+                                ? `Retry Job #${job.number} - ${job.jobclass} at ${retryAt.toISOString()} (attempt ${job.attempts_made}/${retryPolicy.maxAttempts}, error ${job.failed_attempts}/${retryPolicy.maxErrorRetries + 1})`
+                                : `Failed Job #${job.number} - ${job.jobclass} - ${(job.executions[0].duration_ms / 1000).toFixed(2)}s`);
+                        }
+                    }));
+                    this.jobsExecuted++;
+                    this.currentJob = null;
+                    this.updateWorkerStatus({
+                        status: "waiting",
+                        last_job: job._id.toString(),
+                    });
+                }
+                finally {
+                    this.activeJobs.delete(String(job._id));
+                    this.updateWorkerStatus({ status: "waiting" });
+                }
                 yield this.waitRun();
             }
         });

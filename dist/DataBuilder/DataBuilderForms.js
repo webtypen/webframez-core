@@ -41,10 +41,11 @@ class DataBuilderForms {
         if (typeof fields !== "function" && !Object.keys(fields).length)
             return this;
         const type = {
+            model: ctor,
             key,
             singular: source.__singular,
             plural: source.__plural,
-            schema: Object.assign(Object.assign({ version: "1" }, legacy), { collection: legacy.collection || source.__table || model.__table || key, fields }),
+            schema: Object.assign(Object.assign({ version: "1" }, legacy), { collection: legacy.collection || source.__table || model.__table || new ctor().__table || key, fields }),
             forms: source.__forms,
         };
         this.registerType(type);
