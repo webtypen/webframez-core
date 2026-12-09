@@ -1,3 +1,4 @@
+import { ExternalOAuthApps } from "./Auth/ExternalOAuth/ExternalOAuthApps";
 import { Auth } from "./Auth/Auth";
 import { Config } from "./Config";
 import { DatatableRegistry } from "./Datatable/DatatableRegistry";
@@ -35,6 +36,7 @@ export class LambdaApplication {
         }
 
         Auth.init();
+        ExternalOAuthApps.configure(options?.kernel?.externalOAuth);
 
         if (options && options.errorHandler) {
             if (Array.isArray(options.errorHandler)) {
@@ -52,6 +54,7 @@ export class LambdaApplication {
             tempDir: options && options.tempDir ? options.tempDir : null,
         });
 
+        ExternalOAuthApps.registerRoutes(Router.basename);
         if (options && options.datatables) {
             DatatableRegistry.registerMany(options.datatables);
         }

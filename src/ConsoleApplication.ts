@@ -1,3 +1,4 @@
+import { ExternalOAuthApps } from "./Auth/ExternalOAuth/ExternalOAuthApps";
 import { Auth } from "./Auth/Auth";
 /// <reference types="node" />
 import { Config } from "./Config";
@@ -64,6 +65,7 @@ export class ConsoleApplication {
             }
         }
         Auth.init();
+        ExternalOAuthApps.configure(options?.kernel?.externalOAuth);
         NotificationService.init();
 
         if (options && options.errorHandler) {

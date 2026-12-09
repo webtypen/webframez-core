@@ -16,11 +16,15 @@ const AuthSecurity_1 = require("./AuthSecurity");
 /** Single-use delivery to a separate frontend origin after a server-side SSO callback. */
 class AuthHandoff {
     constructor(options) {
+        var _a;
         this.options = options;
         if (typeof options.secret !== "string" || options.secret.length < 32)
             throw new Error("Auth handoff requires a strong server secret.");
         if (!options.audience)
             throw new Error("Auth handoff requires an audience.");
+        this.ttlMs = (_a = options.ttlMs) !== null && _a !== void 0 ? _a : 30000;
+        if (!Number.isSafeInteger(this.ttlMs) || this.ttlMs < 1 || this.ttlMs > 15 * 60000)
+            throw new Error("Invalid auth handoff timeout.");
         this.key = (0, crypto_1.createHash)("sha256").update(`webframez-handoff:${options.secret}`).digest();
     }
     rows() {
@@ -37,7 +41,7 @@ class AuthHandoff {
             const encrypted = Buffer.concat([cipher.update(JSON.stringify(payload), "utf8"), cipher.final()]);
             yield (yield this.rows()).insertOne({ _id: (0, AuthSecurity_1.hashAuthToken)(code), audience: this.options.audience,
                 iv: iv.toString("base64"), tag: cipher.getAuthTag().toString("base64"), payload: encrypted.toString("base64"),
-                expiresAt: Date.now() + 30000, purgeAt: new Date(Date.now() + 60000), consumedAt: null });
+                expiresAt: Date.now() + this.ttlMs, purgeAt: new Date(Date.now() + this.ttlMs + 30000), consumedAt: null });
             return code;
         });
     }

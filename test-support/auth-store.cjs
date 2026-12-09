@@ -6,7 +6,7 @@ function matches(row, filter) {
  return Object.entries(filter).every(([key, condition]) => {
   if(key === '$or')return condition.some(part=>matches(row,part));
   if(key === '$and')return condition.every(part=>matches(row,part));
-  const value=row[key];
+  const value=key.split(".").reduce((parent,field)=>parent?.[field],row);
   if(condition && typeof condition==='object' && !Array.isArray(condition)) {
    return Object.entries(condition).every(([op, expected])=>op==='$gt'?value>expected:op==='$lte'?value<=expected:op==='$in'?expected.includes(value):op==='$exists'?(value!==undefined)===expected:op==='$ne'?value!==expected:false);
   }

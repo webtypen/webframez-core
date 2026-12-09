@@ -10,6 +10,7 @@ var __awaiter = (this && this.__awaiter) || function (thisArg, _arguments, P, ge
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.ConsoleApplication = void 0;
+const ExternalOAuthApps_1 = require("./Auth/ExternalOAuth/ExternalOAuthApps");
 const Auth_1 = require("./Auth/Auth");
 /// <reference types="node" />
 const Config_1 = require("./Config");
@@ -70,12 +71,14 @@ class ConsoleApplication {
         });
     }
     bootScoped(options) {
+        var _a;
         if (options && options.config) {
             for (let key in options.config) {
                 Config_1.Config.register(key, options.config[key]);
             }
         }
         Auth_1.Auth.init();
+        ExternalOAuthApps_1.ExternalOAuthApps.configure((_a = options === null || options === void 0 ? void 0 : options.kernel) === null || _a === void 0 ? void 0 : _a.externalOAuth);
         NotificationService_1.NotificationService.init();
         if (options && options.errorHandler) {
             if (Array.isArray(options.errorHandler)) {

@@ -3,10 +3,12 @@ import type { DocumentDatabase } from "../Database/DatabaseAdapter";
 export declare class AuthHandoff {
     private readonly options;
     private readonly key;
+    private readonly ttlMs;
     constructor(options: {
         secret: string;
         audience: string;
         connection?: string;
+        ttlMs?: number;
         database?: () => Promise<DocumentDatabase>;
     });
     private rows;

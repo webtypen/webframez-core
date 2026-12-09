@@ -1,3 +1,4 @@
+import { ExternalOAuthApps } from "./Auth/ExternalOAuth/ExternalOAuthApps";
 import { Auth } from "./Auth/Auth";
 /// <reference types="node" />
 import http, { Server } from "http";
@@ -76,6 +77,7 @@ export class WebApplication {
             }
         }
         Auth.init();
+        ExternalOAuthApps.configure(options?.kernel?.externalOAuth);
         NotificationService.init();
 
         if (options && options.errorHandler) {
@@ -109,6 +111,7 @@ export class WebApplication {
             tempDir: options && options.tempDir ? options.tempDir : null,
         });
 
+        ExternalOAuthApps.registerRoutes(Router.basename);
         this.modulesLoader.initRoutes();
         ApiScopeRegistry.register({
             kernel: options && options.kernel ? options.kernel : null,

@@ -10,3 +10,5 @@ export * from "./PasswordReset";
 export * from "./AuthMembership";
 export * from "./AuthHandoff";
 export * from "./AuthResourceAccess";
+export * from "./ExternalOAuth/ExternalOAuthTypes";
+export { ExternalOAuthApps } from "./ExternalOAuth/ExternalOAuthApps";

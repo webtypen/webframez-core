@@ -14,6 +14,7 @@ var __exportStar = (this && this.__exportStar) || function(m, exports) {
     for (var p in m) if (p !== "default" && !Object.prototype.hasOwnProperty.call(exports, p)) __createBinding(exports, m, p);
 };
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.ExternalOAuthApps = void 0;
 __exportStar(require("./AuthTypes"), exports);
 __exportStar(require("./UserAuth"), exports);
 __exportStar(require("./UserPermissions"), exports);
@@ -26,3 +27,6 @@ __exportStar(require("./PasswordReset"), exports);
 __exportStar(require("./AuthMembership"), exports);
 __exportStar(require("./AuthHandoff"), exports);
 __exportStar(require("./AuthResourceAccess"), exports);
+__exportStar(require("./ExternalOAuth/ExternalOAuthTypes"), exports);
+var ExternalOAuthApps_1 = require("./ExternalOAuth/ExternalOAuthApps");
+Object.defineProperty(exports, "ExternalOAuthApps", { enumerable: true, get: function () { return ExternalOAuthApps_1.ExternalOAuthApps; } });

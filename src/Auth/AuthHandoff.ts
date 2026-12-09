@@ -6,10 +6,13 @@ import { hashAuthToken, randomAuthToken } from "./AuthSecurity";
 /** Single-use delivery to a separate frontend origin after a server-side SSO callback. */
 export class AuthHandoff {
     private readonly key: Buffer;
+    private readonly ttlMs: number;
 
-    constructor(private readonly options: { secret: string; audience: string; connection?: string; database?: () => Promise<DocumentDatabase> }) {
+    constructor(private readonly options: { secret: string; audience: string; connection?: string; ttlMs?: number; database?: () => Promise<DocumentDatabase> }) {
         if (typeof options.secret !== "string" || options.secret.length < 32) throw new Error("Auth handoff requires a strong server secret.");
         if (!options.audience) throw new Error("Auth handoff requires an audience.");
+        this.ttlMs = options.ttlMs ?? 30_000;
+        if (!Number.isSafeInteger(this.ttlMs) || this.ttlMs < 1 || this.ttlMs > 15 * 60_000) throw new Error("Invalid auth handoff timeout.");
         this.key = createHash("sha256").update(`webframez-handoff:${options.secret}`).digest();
     }
 
@@ -25,7 +28,7 @@ export class AuthHandoff {
         const encrypted = Buffer.concat([cipher.update(JSON.stringify(payload), "utf8"), cipher.final()]);
         await (await this.rows()).insertOne({ _id: hashAuthToken(code), audience: this.options.audience,
             iv: iv.toString("base64"), tag: cipher.getAuthTag().toString("base64"), payload: encrypted.toString("base64"),
-            expiresAt: Date.now() + 30000, purgeAt: new Date(Date.now() + 60000), consumedAt: null });
+            expiresAt: Date.now() + this.ttlMs, purgeAt: new Date(Date.now() + this.ttlMs + 30_000), consumedAt: null });
         return code;
     }
 

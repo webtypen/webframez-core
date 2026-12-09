@@ -638,3 +638,62 @@ submitted form values. Use the filter in conditional writes where concurrent
 revocation must also constrain an already running operation. Existing records
 without a creator or assignment gain no scoped access. Scope membership itself
 does not grant another application's login or tenant membership.
+
+## Externe OAuth2-Apps der Anwendung
+
+`BaseKernelWeb.externalOAuth` registriert OAuth2-Apps für angemeldete Benutzer.
+Dieselbe Registrierung kann der Console-Kernel für Hintergrundjobs verwenden.
+Webframez stellt die Anmelde-URL, OAuth2 Authorization Code mit PKCE, den
+einmaligen Callback, verschlüsselte Zugangsdaten und atomare Token-Erneuerung
+bereit. Die Anwendung liefert die OAuth2-Clientdaten aus ihrem Secret Store und
+entscheidet, welche Benutzer und Mitgliedschaften eine App nutzen dürfen.
+
+```ts
+static externalOAuth: ExternalOAuthConfig = {
+    encryptionKey: loadExternalOAuthKey(),
+    callbackUrl: "https://app.example.com/oauth2/apps/callback",
+    middleware: ["auth"],
+    resolveScope: resolveExternalOAuthScope,
+    validateScope: validateExternalOAuthScope,
+    apps: [{
+        id: "office",
+        name: "Microsoft 365",
+        provider: "office",
+        clientId: microsoftClientId,
+        clientSecret: microsoftClientSecret,
+        authorizationUrl: microsoftAuthorizationUrl,
+        tokenUrl: microsoftTokenUrl,
+        scopes: ["offline_access", "Files.Read"],
+    }],
+};
+```
+
+`resolveScope(req)` verwendet authentifizierte, serverseitig aufgelöste
+Identitäten. Für Umgebungen gibt die Funktion zusätzlich `tenantId` und
+`membershipId` zurück. In simplebis stehen dafür die Environment-ID und
+die ID des passenden `environments_users`-Datensatzes zur Verfügung.
+`validateScope(scope, app)` lädt Benutzer, Umgebung und Mitgliedschaft neu
+und prüft, dass sie zusammengehören und die App weiterhin erlaubt ist.
+Das Framework ruft diese Prüfung auch beim Callback und der serverseitigen
+Token-Nutzung auf. Browserwerte für Benutzer oder Mitgliedschaft gehören
+nicht in den Scope-Resolver. `AuthMembership` kann die Zuordnung in
+Anwendungen mit einem eigenen Membership-Modell auflösen.
+
+Die öffentliche API unter `/oauth2/apps` listet die erlaubten Apps und ihren
+Verbindungsstatus. `POST /oauth2/apps/:app/connect` liefert die Anmelde-URL,
+`POST /oauth2/apps/:app/disconnect` entfernt die lokale Verbindung. Der
+Callback ist bei konfiguriertem `callbackUrl` unter `/oauth2/apps/callback` erreichbar.
+Ohne `callbackUrl` verwendet Core ausschließlich bereits verbundene Konten
+und startet keine neue OAuth2-Anmeldung. Der optionale
+`prefix` muss zur beim Provider registrierten Callback-URL passen.
+Zugangsdaten sind ausschließlich über `ExternalOAuthApps.token(req, id)`
+für serverseitige Consumer verfügbar.
+
+Für bestehende Verbindungen kann eine App `legacy.status(scope)` und
+`legacy.token(scope)` hinterlegen. Beide Funktionen müssen den
+serverseitigen Scope verwenden. AP-Industrie kann damit den vorhandenen
+OneDrive-Verbindungsdatensatz verwenden und SLS seinen bestehenden
+Microsoft-Mail-Dienst. Der Adapter überlässt die Erneuerung dieser
+bestehenden Tokens der jeweiligen Anwendung. Neue Verbindungen speichert
+Core. Eine ausdrücklich getrennte Core-Verbindung greift anschließend
+nicht auf den Legacy-Adapter zurück.

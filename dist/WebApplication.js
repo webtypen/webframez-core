@@ -13,6 +13,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.WebApplication = void 0;
+const ExternalOAuthApps_1 = require("./Auth/ExternalOAuth/ExternalOAuthApps");
 const Auth_1 = require("./Auth/Auth");
 /// <reference types="node" />
 const http_1 = __importDefault(require("http"));
@@ -75,6 +76,7 @@ class WebApplication {
         });
     }
     bootScoped(options) {
+        var _a;
         if (this.server || this.closing)
             throw new Error("WebApplication instances can only boot once.");
         const extensions = (options === null || options === void 0 ? void 0 : options.extensions) || [];
@@ -95,6 +97,7 @@ class WebApplication {
             }
         }
         Auth_1.Auth.init();
+        ExternalOAuthApps_1.ExternalOAuthApps.configure((_a = options === null || options === void 0 ? void 0 : options.kernel) === null || _a === void 0 ? void 0 : _a.externalOAuth);
         NotificationService_1.NotificationService.init();
         if (options && options.errorHandler) {
             if (Array.isArray(options.errorHandler)) {
@@ -123,6 +126,7 @@ class WebApplication {
             routesFunction: options && options.routesFunction ? options.routesFunction : null,
             tempDir: options && options.tempDir ? options.tempDir : null,
         });
+        ExternalOAuthApps_1.ExternalOAuthApps.registerRoutes(Router_1.Router.basename);
         this.modulesLoader.initRoutes();
         ApiScopeRegistry_1.ApiScopeRegistry.register({
             kernel: options && options.kernel ? options.kernel : null,
