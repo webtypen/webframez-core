@@ -784,6 +784,14 @@ export default {
 };
 ```
 
+For short polling jobs, use `["every_x_secs", 10, { catchUp: "latest" }]`.
+Second intervals accept integer values from 5 to 86,400, follow UTC duration
+boundaries and have occurrence keys that distinguish seconds and repeated DST
+hours. `catchUp: "latest"` coalesces missed checks; omit it when every occurrence
+must be queued. The console scheduler polls every five seconds, so queue load
+and worker polling still contribute to execution latency. Existing minute and
+calendar schedule keys remain unchanged.
+
 ### Retry limits and long-running polling
 
 Console workers and the embedded `Queue` share finite limits. Defaults are
