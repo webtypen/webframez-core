@@ -117,6 +117,9 @@ class QueueWorkerCommand extends ConsoleCommand_1.ConsoleCommand {
         if (type === "every_x_mins") {
             return `every ${value} minute(s)${suffix}`;
         }
+        if (type === "every_x_secs") {
+            return `every ${value} second(s)${suffix}`;
+        }
         if (type === "monthly") {
             return `monthly on day ${value} at ${rawOptions}${suffix}`;
         }
@@ -400,7 +403,7 @@ class QueueWorkerCommand extends ConsoleCommand_1.ConsoleCommand {
     }
     createAutomationEntry(automation, type, value, options, executionIdentifier, executionKey, dueAt) {
         return Object.assign(Object.assign({}, automation), { _execution: {
-                key: `${automation.jobclass}_${executionKey}${executionIdentifier ? "_" + executionIdentifier : ""}_${dueAt.format("YYYY-MM-DD_HH:mm")}`,
+                key: `${automation.jobclass}_${executionKey}${executionIdentifier ? "_" + executionIdentifier : ""}_${type === "every_x_secs" ? dueAt.valueOf() : dueAt.format("YYYY-MM-DD_HH:mm")}`,
                 type: type,
                 value: value,
                 identifier: executionIdentifier,

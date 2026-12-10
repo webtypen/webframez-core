@@ -22,7 +22,10 @@ function getDueAutomationExecutions(executions, since, until, timezone = "Europe
         }
         const [type, value, rawOptions, rawExtraOptions] = execution;
         const options = type === "monthly" && typeof rawOptions === "string" ? rawExtraOptions : rawOptions;
-        if (type !== "every_x_mins" && type !== "daily" && type !== "every_hour" && type !== "monthly" && !days.includes(type)) {
+        if (type !== "every_x_secs" && type !== "every_x_mins" && type !== "daily" && type !== "every_hour" && type !== "monthly" && !days.includes(type)) {
+            continue;
+        }
+        if (type === "every_x_secs" && (!Number.isSafeInteger(value) || value < 5 || value > 86400)) {
             continue;
         }
         if (type === "every_x_mins" && (!value || isNaN(parseInt(value)) || parseInt(value) <= 0)) {
@@ -49,6 +52,17 @@ function getDueAutomationExecutions(executions, since, until, timezone = "Europe
             identifier: executionIdentifier,
             dueAt: dueAt,
         });
+        if (type === "every_x_secs") {
+            // UTC interval boundaries avoid duplicate keys at DST fall-back.
+            const interval = value * 1000;
+            const first = (Math.floor(checkedSince.valueOf() / interval) + 1) * interval;
+            const last = Math.floor(now.valueOf() / interval) * interval;
+            const start = (options === null || options === void 0 ? void 0 : options.catchUp) === "latest" ? last : first;
+            for (let timestamp = start; timestamp >= first && timestamp <= last; timestamp += interval) {
+                pushIfDue(out, entry((0, moment_timezone_1.default)(timestamp).tz(timezone)), checkedSince, now);
+            }
+            continue;
+        }
         if (type === "every_hour") {
             const minute = parseInt(value && !isNaN(parseInt(value)) ? value : "0");
             let dueAt = checkedSince.clone().startOf("hour").minute(minute).second(0).millisecond(0);
@@ -118,10 +132,13 @@ function matchesAutomationExecutions(executions, date, timezone = "Europe/Berlin
     if (!executions || executions.length < 1 || !date) {
         return false;
     }
-    const dueAt = (0, moment_timezone_1.default)(date).tz(timezone).second(0).millisecond(0);
-    const since = dueAt.clone().subtract(1, "millisecond");
-    const until = dueAt.clone();
-    return getDueAutomationExecutions(executions, since, until, timezone).some((execution) => execution.dueAt.isSame(dueAt));
+    return executions.some(execution => {
+        const dueAt = (0, moment_timezone_1.default)(date).tz(timezone).millisecond(0);
+        if ((execution === null || execution === void 0 ? void 0 : execution[0]) !== "every_x_secs")
+            dueAt.second(0);
+        return getDueAutomationExecutions([execution], dueAt.clone().subtract(1, "millisecond"), dueAt, timezone)
+            .some(item => item.dueAt.isSame(dueAt));
+    });
 }
 exports.matchesAutomationExecutions = matchesAutomationExecutions;
 /** Next wall-clock automation occurrence, preserving the scheduler's timezone/DST semantics. */
@@ -129,10 +146,14 @@ function nextAutomationExecution(executions, after, timezone = "Europe/Berlin") 
     const since = (0, moment_timezone_1.default)(after).tz(timezone);
     if (!since.isValid() || !moment_timezone_1.default.tz.zone(timezone))
         throw new Error("Invalid automation time or timezone");
+    // Catch-up coalesces missed checks, not predictions of the next occurrence.
+    const prediction = executions.map(execution => (execution === null || execution === void 0 ? void 0 : execution[0]) === "every_x_secs"
+        ? [execution[0], execution[1], Object.assign(Object.assign({}, execution[2]), { catchUp: undefined })]
+        : execution);
     // Short windows avoid materializing months of minute/hourly occurrences just to find one.
     const windows = [[1, "minutes"], [1, "hours"], [1, "days"], [8, "days"], [2, "months"]];
     for (const [amount, unit] of windows) {
-        const due = getDueAutomationExecutions(executions, since, since.clone().add(amount, unit), timezone);
+        const due = getDueAutomationExecutions(prediction, since, since.clone().add(amount, unit), timezone);
         const first = due.reduce((best, entry) => !best || entry.dueAt.isBefore(best.dueAt) ? entry : best, null);
         if (first)
             return first.dueAt.toDate();
