@@ -131,7 +131,8 @@ class ApiScopeRegistryFacade {
             const context = await runApiScopeRegistrationMiddleware(registration, req, res);
             const paramsSource = (func.requestMethod || req.method).toUpperCase() === "GET" ? req.query : req.body;
             const params = validateApiFunctionParams(func.params || {}, paramsSource || {});
-            const result = await ErrorHandler.withContext({ api: { scope: registration.scopeClass.name, function: func.key } }, () => DataActivity.withRequest(req, () => DataActivity.withContext({ source: { type: "apiFunction", scope: registration.scopeClass.name, name: func.key } },
+            const scope = instantiateApiScope(registration.scopeClass).key;
+            const result = await ErrorHandler.withContext({ api: { scope, function: func.key } }, () => DataActivity.withRequest(req, () => DataActivity.withContext({ apiFunction: { scope, name: func.key }, source: { type: "apiFunction", scope, name: func.key } },
                 () => func.handle({ context, params, request: req, response: res }))));
             return toApiFunctionHttpResult(res, result);
         } catch (error: any) {

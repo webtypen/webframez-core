@@ -20,6 +20,16 @@ export class QueueExecutionContext {
         return value ? JSON.parse(JSON.stringify(value)) : undefined;
     }
 
+    /** Read server-owned metadata without cloning the complete job context on every model write. */
+    static getContext(): Readonly<Record<string, unknown>> {
+        return this.storage.getStore() || {};
+    }
+
+    /** Scope trusted, already projected metadata without serializing an entire parent job. */
+    static withMetadata<T>(metadata: Record<string, unknown>, callback: () => T): T {
+        return this.storage.run({ ...this.storage.getStore(), ...metadata }, callback);
+    }
+
     static run<T>(context: Record<string, unknown> | undefined, callback: () => T): T {
         return this.storage.run(context ? JSON.parse(JSON.stringify(context)) : {}, callback);
     }

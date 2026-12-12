@@ -335,3 +335,86 @@ deleted records whose original authorization data may no longer exist. When
 centralizing logs, also filter `connection` if record IDs overlap. Suitable
 application migrations can add compound indexes for environment/collection/record
 ID/time and actor/time; Core does not automatically change indexes or delete logs.
+
+## Agent, MCP and QueueJob attribution (Core 0.3.122 / AI 0.0.180)
+
+The authenticated principal remains in `actor`, `user`, `apiKey` and `session`.
+Execution provenance is independent, so an agent acting with a user's API key
+records **both** that key and the agent. Existing application `resolveContext`
+and `contextFields` mappings (including simplebis `_user`, `_env`, `_env_user`)
+continue to apply.
+
+| Field | Meaning |
+| --- | --- |
+| `execution.type` | `agent`, `user`, `system` or `unknown` |
+| `execution.via` | Observed boundary: `mcp`, `agent`, `http`, `job`, or explicit application context |
+| `agent` | Executing agent name, optional ID/run ID, evidence |
+| `conversation` | Conversation key/ID when available, evidence |
+| `ai` | Platform, provider and LLM model, with platform/model evidence |
+| `tool` | Tool name, call ID, MCP server and transport when available |
+| `apiFunction` | Actual API scope key and function key, also retained inside DataBuilder saves |
+| `queueJob` | Currently executing job ID, class, worker and attempt |
+
+The existing top-level `model` still identifies the **database Model**;
+`ai.model` identifies the configured or provider-reported **language model**.
+`target` remains the application category (e.g. `user` or `customers`), independent
+of the acting principal and execution type. No data migration is required.
+
+With the companion AI package, registered MCP tools and authenticated agent
+ApiFunction executions establish context automatically, even with AI usage
+statistics disabled. HTTP ApiFunctions record their actual scope and function.
+Ordinary authenticated user writes default to `user`; API-key calls without an
+observed agent context remain `unknown`. A background job without agent context
+is `system`. These categories describe observed runtime context, **not proof that
+a human or a particular external model produced a request**. Historical entries
+without `execution` remain unclassified; do not interpret absence as `user`.
+
+External clients can optionally send MCP call metadata:
+
+```json
+{
+  "_meta": {
+    "webframez.ai/invoker": {
+      "agent": "assistant",
+      "conversationKey": "conversation-123",
+      "runId": "run-123",
+      "provider": "openai",
+      "model": "model-id"
+    }
+  }
+}
+```
+
+The AI adapter recognizes client names such as Codex, ChatGPT and webframez-ai.
+These names and external metadata are `client_reported`, never authorization or
+verified model identity. Internal execution metadata is `runtime`; unavailable
+information is omitted or `unknown`. Outbound webframez-ai MCP calls forward only
+these bounded attribution hints. Clients that supply no conversation/model cannot
+be attributed to one automatically. Do not copy request bodies into trusted
+`DataActivity.withContext` or `request.aiStatistics`.
+
+Provenance uses a fixed scalar allowlist, strings up to 256 characters and the
+existing total event budget. It stores no prompts, tool arguments, response bodies
+or credentials. Attribution adds no database reads, model calls, polling or jobs.
+Context is isolated per asynchronous invocation. Queue enqueue/save forwards only
+provenance in `execution_context.dataActivity`; actor/session/tenant authentication
+is not copied by this bridge. Workers must retain their normal trusted tenant and
+identity restoration/authorization. The executing worker's job metadata takes
+precedence, so a child job records its own ID rather than its parent's.
+
+Custom server-side integrations can establish the same context:
+
+```ts
+await DataActivity.withContext({
+    execution: { type: "agent", via: "explicit" },
+    agent: { name: "import-assistant", runId, evidence: "runtime" },
+    conversation: { key: conversationKey, evidence: "runtime" },
+    ai: { platform: "custom-harness", provider, model, modelEvidence: "runtime" },
+}, () => record.save());
+```
+
+A harness may query recent events with its existing tenant/record authorization
+and filter `execution.type`, then load only relevant changes. This release adds
+the attribution foundation; it does not automatically inject history into prompts
+or expose a new history endpoint. Upgrade Core and AI together and deduplicate
+Core in the application dependency tree so Models and AI share one context store.

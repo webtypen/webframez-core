@@ -684,3 +684,86 @@ test('driver model instrumentation captures overrides once while retaining retur
     await row.update({ title: 'excluded' });
     assert.equal(events().length, 2);
 });
+
+test('agent provenance preserves the authenticated principal, bounds metadata and survives nested form sources', async t => {
+    const { Post, events, config, errors } = fixture(t);
+    config.contextFields = ['_user', '_env', '_env_user', 'execution'];
+    config.resolveContext = req => ({ actor: { type: 'apiKey', id: req.apiKey.id }, apiKey: req.apiKey,
+        user: { id: 'owner' }, session: { id: 'session' }, fields: { _user: 'owner', _env: 'tenant', _env_user: 'membership', execution: 'forged' } });
+    await DataActivity.withRequest({ apiKey: { id: 'key', secret: 'SECRET' } }, () => DataActivity.withContext({
+        execution: { type: 'agent', via: 'mcp' }, agent: { name: 'assistant', runId: 'run', evidence: 'runtime', secret: 'SECRET' },
+        conversation: { key: 'chat' }, ai: { platform: 'webframez-ai', provider: 'openai', model: 'llm', prompt: 'SECRET' },
+        tool: { name: 'x'.repeat(1000), callId: 'call', arguments: { secret: 'SECRET' } }, apiFunction: { scope: 'billing', name: 'save' },
+    }, () => DataActivity.withContext({ source: { type: 'databuilder' } }, () => Object.assign(new Post(), { title: 'saved' }).save())));
+    const event = events()[0];
+    assert.deepEqual(event.execution, { type: 'agent', via: 'mcp' });
+    assert.equal(event.actor.type, 'apiKey'); assert.equal(event.apiKey.id, 'key');
+    assert.equal(event.user.id, 'owner'); assert.equal(event.session.id, 'session');
+    assert.deepEqual([event._user, event._env, event._env_user], ['owner', 'tenant', 'membership']);
+    assert.equal(event.model, 'Post'); assert.equal(event.ai.model, 'llm');
+    assert.equal(event.source.type, 'databuilder'); assert.deepEqual(event.apiFunction, { scope: 'billing', name: 'save' });
+    assert.equal(event.tool.name.length, 256); assert.doesNotMatch(JSON.stringify(event), /SECRET|forged/);
+    assert.deepEqual(errors, []);
+});
+
+test('parallel agent and direct user writes keep separate provenance; request payload cannot forge it', async t => {
+    const { Post, events } = fixture(t);
+    await Promise.all(['one', 'two'].map((name, i) => DataActivity.withContext({
+        execution: { type: 'agent', via: 'agent' }, agent: { name }, conversation: { key: name },
+    }, async () => {
+        await new Promise(resolve => setTimeout(resolve, i ? 1 : 8));
+        await Object.assign(new Post(), { title: name }).save();
+    })));
+    await DataActivity.withRequest({ auth: { session: { id: 'session', subject: 'human' } },
+        body: { execution: { type: 'agent' }, agent: { name: 'forged' } }, _meta: { agent: 'forged' } },
+        () => Object.assign(new Post(), { title: 'human' }).save());
+    for (const event of events().slice(0, 2)) {
+        assert.equal(event.agent.name, event.recordName); assert.equal(event.conversation.key, event.recordName);
+    }
+    assert.equal(events()[2].execution.type, 'user'); assert.equal(events()[2].agent, undefined);
+});
+
+test('queued work carries bounded provenance without auth data and records the executing job, including child jobs', async t => {
+    const { QueueExecutionContext } = require('../dist');
+    const { Post, events } = fixture(t);
+    const captured = DataActivity.withContext({ execution: { type: 'agent', via: 'mcp' }, agent: { name: 'assistant' },
+        conversation: { key: 'chat' }, ai: { model: 'llm' }, tool: { name: 'save' }, apiFunction: { scope: 'billing', name: 'save' },
+        user: { id: 'SECRET_USER' }, session: { id: 'SECRET_SESSION' }, fields: { _env: 'SECRET_TENANT' }, queueJob: { id: 'parent' },
+    }, () => QueueExecutionContext.capture());
+    assert.doesNotMatch(JSON.stringify(captured), /SECRET|parent/);
+    for (const id of ['worker-job', 'child-job']) await ErrorHandler.withContext({ job: { id, jobclass: 'Import', worker: 'w', attempt: 2 } },
+        () => QueueExecutionContext.run(captured, () => Object.assign(new Post(), { title: id }).save()));
+    for (const event of events()) {
+        assert.equal(event.queueJob.id, event.recordName); assert.equal(event.queueJob.attempt, 2);
+        assert.equal(event.agent.name, 'assistant'); assert.equal(event.execution.type, 'agent'); assert.equal(event.actor.type, 'unknown');
+        assert.equal(event.apiFunction.scope, 'billing'); assert.equal(event.user, undefined); assert.equal(event.session, undefined);
+    }
+    await ErrorHandler.withContext({ job: { id: 'cron', jobclass: 'Import' } }, () => Object.assign(new Post(), { title: 'cron' }).save());
+    assert.deepEqual(events()[2].execution, { type: 'system', via: 'job' });
+    assert.equal(events()[2].agent, undefined); assert.equal(QueueExecutionContext.capture(), undefined);
+});
+
+test('agent context adds no snapshot reads and disabled logging remains free of activity writes', async t => {
+    const { Post, db, events } = fixture(t, { enabled: false });
+    await DataActivity.withContext({ execution: { type: 'agent', via: 'mcp' }, agent: { name: 'bot' } },
+        () => Object.assign(new Post(), { title: 'untracked' }).save());
+    assert.equal(db().reads.size, 0); assert.equal(events().length, 0);
+});
+
+test('HTTP ApiFunctions store the configured scope key and retain it across nested DataBuilder source contexts', async t => {
+    const { ApiFunction, ApiScope, ApiScopeRegistry, Request, Response } = require('../dist');
+    const { Post, events } = fixture(t);
+    class Save extends ApiFunction {
+        key = 'save'; params = {}; requestMethod = 'POST';
+        async handle() {
+            await DataActivity.withContext({ source: { type: 'databuilder' } }, () => Object.assign(new Post(), { title: 'HTTP' }).save());
+            return { ok: true };
+        }
+    }
+    class BillingScope extends ApiScope { key = 'billing'; functions = [Save]; }
+    const request = Object.assign(new Request(), { method: 'POST', body: {}, auth: { session: { subject: 'user', id: 'session' } } });
+    await ApiScopeRegistry.handleHttpFunction({ scopeClass: BillingScope }, Save, request, new Response({ mode: 'ai-agent' }));
+    assert.equal(events().length, 1);
+    assert.deepEqual(events()[0].apiFunction, { scope: 'billing', name: 'save' });
+    assert.equal(events()[0].source.type, 'databuilder'); assert.equal(events()[0].execution.type, 'user');
+});

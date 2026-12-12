@@ -16,6 +16,14 @@ class QueueExecutionContext {
         const value = this.storage.getStore();
         return value ? JSON.parse(JSON.stringify(value)) : undefined;
     }
+    /** Read server-owned metadata without cloning the complete job context on every model write. */
+    static getContext() {
+        return this.storage.getStore() || {};
+    }
+    /** Scope trusted, already projected metadata without serializing an entire parent job. */
+    static withMetadata(metadata, callback) {
+        return this.storage.run(Object.assign(Object.assign({}, this.storage.getStore()), metadata), callback);
+    }
     static run(context, callback) {
         return this.storage.run(context ? JSON.parse(JSON.stringify(context)) : {}, callback);
     }

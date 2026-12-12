@@ -31,6 +31,8 @@ const get_1 = __importDefault(require("lodash/get"));
 const Config_1 = require("../Config");
 const DBConnection_1 = require("../Database/DBConnection");
 const ErrorHandler_1 = require("../ErrorHandling/ErrorHandler");
+const QueueExecutionContext_1 = require("../Queue/QueueExecutionContext");
+const DataActivityProvenance_1 = require("./DataActivityProvenance");
 const DataActivityDiff_1 = require("./DataActivityDiff");
 const DataActivityLimits_1 = require("./DataActivityLimits");
 const defaultsExcluded = ["__builder", "__referenceRevision"];
@@ -71,7 +73,10 @@ class DataActivity {
         }
     }
     static withContext(context, callback) {
-        return this.context.run(Object.assign(Object.assign({}, this.context.getStore()), context), callback);
+        const merged = Object.assign(Object.assign({}, this.context.getStore()), context);
+        const provenance = (0, DataActivityProvenance_1.dataActivityProvenance)(Object.assign(Object.assign({}, QueueExecutionContext_1.QueueExecutionContext.getContext().dataActivity), merged));
+        return this.context.run(merged, () => Object.keys(provenance).length
+            ? QueueExecutionContext_1.QueueExecutionContext.withMetadata({ dataActivity: provenance }, callback) : callback());
     }
     static withRequest(request, callback) {
         var _a;
@@ -172,21 +177,31 @@ class DataActivity {
         return parts.length ? parts.join(" ") : undefined;
     }
     static identity(input) {
-        var _a, _b, _c, _d;
+        var _a, _b, _c, _d, _e, _f;
         return __awaiter(this, void 0, void 0, function* () {
             const scoped = this.context.getStore() || {}, request = input.request || scoped.request;
             const auth = request === null || request === void 0 ? void 0 : request.auth;
-            const base = Object.assign(Object.assign({}, (auth ? { actor: { type: "user", id: auth.session.subject }, user: { id: auth.session.subject },
+            const base = Object.assign(Object.assign(Object.assign({}, (0, DataActivityProvenance_1.dataActivityProvenance)(QueueExecutionContext_1.QueueExecutionContext.getContext().dataActivity)), (auth ? { actor: { type: "user", id: auth.session.subject }, user: { id: auth.session.subject },
                 session: { id: auth.session.id, issuer: auth.session.issuer }, environment: (_a = auth.session.environment) !== null && _a !== void 0 ? _a : undefined } : {})), scoped);
             const resolved = yield ((_c = (_b = this.config()).resolveContext) === null || _c === void 0 ? void 0 : _c.call(_b, request, base));
             const context = Object.assign(Object.assign({}, base), resolved);
+            const runtime = ErrorHandler_1.ErrorHandler.getContext();
+            const provenance = (0, DataActivityProvenance_1.dataActivityProvenance)(context);
+            const job = runtime.job || context.queueJob;
+            const jobText = (value) => typeof value === "string" ? value.slice(0, 256) || undefined : undefined;
+            const queueJob = (job === null || job === void 0 ? void 0 : job.id) ? { id: String(job.id).slice(0, 256), jobclass: jobText(job.jobclass),
+                worker: jobText(job.worker), attempt: Number.isSafeInteger(job.attempt) ? job.attempt : undefined } : undefined;
+            if (provenance.apiFunction === undefined)
+                provenance.apiFunction = (0, DataActivityProvenance_1.dataActivityProvenance)({ apiFunction: {
+                        scope: (_d = runtime.api) === null || _d === void 0 ? void 0 : _d.scope, name: (_e = runtime.api) === null || _e === void 0 ? void 0 : _e.function,
+                    } }).apiFunction;
             // Explicit projection prevents even accidental resolver/request spreads from persisting secrets.
             const identity = (value) => (value === null || value === void 0 ? void 0 : value.id) == null ? undefined : Object.assign({ id: String(value.id) }, (value.name == null ? {} : { name: String(value.name) }));
             const actor = context.actor || (context.apiKey ? Object.assign({ type: "apiKey" }, identity(context.apiKey)) :
                 context.user ? Object.assign({ type: "user" }, identity(context.user)) : { type: "unknown" });
             const source = input.source || context.source || (request ? { type: "http", name: request.method } : { type: "model" });
             const fields = {};
-            const reserved = new Set(["_id", "__proto__", "prototype", "constructor", "fields", "target", "version", "eventId", "timestamp", "operationId", "actor", "action", "model", "collection", "connection", "recordId", "recordName", "previousRecordName", "changes", "truncation", "operation", "user", "apiKey", "session", "application", "tenant", "environment", "requestId", "source"]);
+            const reserved = new Set(["execution", "agent", "conversation", "ai", "tool", "apiFunction", "queueJob", "_id", "__proto__", "prototype", "constructor", "fields", "target", "version", "eventId", "timestamp", "operationId", "actor", "action", "model", "collection", "connection", "recordId", "recordName", "previousRecordName", "changes", "truncation", "operation", "user", "apiKey", "session", "application", "tenant", "environment", "requestId", "source"]);
             const fieldBudget = new DataActivityLimits_1.DataActivityBudget((0, DataActivityLimits_1.dataActivityLimits)(this.config()).maxEventBytes);
             for (const key of this.config().contextFields || []) {
                 if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || reserved.has(key) || this.excluded([key], []))
@@ -196,16 +211,8 @@ class DataActivity {
                     fields[key] = (0, cloneDeep_1.default)(context.fields[key]);
                 }
             }
-            return {
-                fields,
-                target: context.target,
-                actor: Object.assign(Object.assign({ type: ["user", "apiKey", "system", "unknown"].includes(actor.type) ? actor.type : "unknown" }, (actor.id == null ? {} : { id: String(actor.id) })), (actor.name == null ? {} : { name: String(actor.name) })),
-                user: identity(context.user), apiKey: identity(context.apiKey),
-                session: ((_d = context.session) === null || _d === void 0 ? void 0 : _d.id) == null ? undefined : { id: String(context.session.id), issuer: context.session.issuer },
-                application: context.application, tenant: context.tenant, environment: context.environment,
-                requestId: context.requestId, operationId: context.operationId,
-                source: source && { type: source.type, name: source.name, scope: source.scope },
-            };
+            return Object.assign(Object.assign({}, provenance), { queueJob, execution: provenance.execution || (provenance.agent ? { type: "agent", via: "agent" } : queueJob ? { type: "system", via: "job" }
+                    : context.user && !context.apiKey ? { type: "user", via: "http" } : { type: "unknown" }), fields, target: context.target, actor: Object.assign(Object.assign({ type: ["user", "apiKey", "system", "unknown"].includes(actor.type) ? actor.type : "unknown" }, (actor.id == null ? {} : { id: String(actor.id) })), (actor.name == null ? {} : { name: String(actor.name) })), user: identity(context.user), apiKey: identity(context.apiKey), session: ((_f = context.session) === null || _f === void 0 ? void 0 : _f.id) == null ? undefined : { id: String(context.session.id), issuer: context.session.issuer }, application: context.application, tenant: context.tenant, environment: context.environment, requestId: context.requestId, operationId: context.operationId, source: source && { type: source.type, name: source.name, scope: source.scope } });
         });
     }
     static report(target, stage) {

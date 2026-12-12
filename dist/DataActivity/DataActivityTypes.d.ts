@@ -29,7 +29,49 @@ export type DataActivitySource = {
     name?: string;
     scope?: string;
 };
-export type DataActivityContext = {
+export type DataActivityEvidence = "runtime" | "client_reported" | "unknown";
+/** Execution provenance is separate from the authenticated user/API-key principal. */
+export type DataActivityProvenance = {
+    execution?: {
+        type: "user" | "agent" | "system" | "unknown";
+        via?: "http" | "agent" | "mcp" | "job" | "explicit";
+    };
+    agent?: {
+        name?: string;
+        id?: string;
+        runId?: string;
+        evidence?: DataActivityEvidence;
+    } | null;
+    conversation?: {
+        key?: string;
+        id?: string;
+        evidence?: DataActivityEvidence;
+    } | null;
+    ai?: {
+        platform?: string;
+        provider?: string;
+        model?: string;
+        platformEvidence?: DataActivityEvidence;
+        modelEvidence?: DataActivityEvidence;
+    } | null;
+    tool?: {
+        name?: string;
+        callId?: string;
+        server?: string;
+        transport?: "mcp" | "local" | "provider";
+    } | null;
+    apiFunction?: {
+        scope?: string;
+        name?: string;
+    } | null;
+    queueJob?: {
+        id?: string;
+        jobclass?: string;
+        worker?: string;
+        attempt?: number;
+    };
+};
+export type DataActivityContext = DataActivityProvenance & {
     /** Explicit category for this invocation, e.g. "user" or "customers". */
     target?: string;
     /** Application-owned values; only configured contextFields become top-level record fields. */

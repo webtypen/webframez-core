@@ -5,6 +5,8 @@ import get from "lodash/get";
 import { Config } from "../Config";
 import { DBConnection } from "../Database/DBConnection";
 import { ErrorHandler } from "../ErrorHandling/ErrorHandler";
+import { QueueExecutionContext } from "../Queue/QueueExecutionContext";
+import { dataActivityProvenance } from "./DataActivityProvenance";
 import type { Request } from "../Router/Request";
 import { dataActivityChanges } from "./DataActivityDiff";
 import { DataActivityBudget, DataActivityLimitError, dataActivityLimits } from "./DataActivityLimits";
@@ -71,7 +73,10 @@ export class DataActivity {
     }
 
     static withContext<T>(context: DataActivityContext, callback: () => T): T {
-        return this.context.run({ ...this.context.getStore(), ...context }, callback);
+        const merged = { ...this.context.getStore(), ...context };
+        const provenance = dataActivityProvenance({ ...(QueueExecutionContext.getContext().dataActivity as any), ...merged });
+        return this.context.run(merged, () => Object.keys(provenance).length
+            ? QueueExecutionContext.withMetadata({ dataActivity: provenance }, callback) : callback());
     }
 
     static withRequest<T>(request: Request, callback: () => T): T {
@@ -166,19 +171,29 @@ export class DataActivity {
         const scoped = this.context.getStore() || {}, request = input.request || scoped.request;
         const auth = request?.auth;
         const base: DataActivityContext = {
+            ...dataActivityProvenance(QueueExecutionContext.getContext().dataActivity),
             ...(auth ? { actor: { type: "user" as const, id: auth.session.subject }, user: { id: auth.session.subject },
                 session: { id: auth.session.id, issuer: auth.session.issuer }, environment: auth.session.environment ?? undefined } : {}),
             ...scoped,
         };
         const resolved = await this.config().resolveContext?.(request, base);
         const context = { ...base, ...resolved };
+        const runtime = ErrorHandler.getContext();
+        const provenance = dataActivityProvenance(context);
+        const job = runtime.job || context.queueJob;
+        const jobText = (value: unknown) => typeof value === "string" ? value.slice(0, 256) || undefined : undefined;
+        const queueJob = job?.id ? { id: String(job.id).slice(0, 256), jobclass: jobText(job.jobclass),
+            worker: jobText(job.worker), attempt: Number.isSafeInteger(job.attempt) ? job.attempt : undefined } : undefined;
+        if (provenance.apiFunction === undefined) provenance.apiFunction = dataActivityProvenance({ apiFunction: {
+            scope: runtime.api?.scope, name: runtime.api?.function,
+        } }).apiFunction;
         // Explicit projection prevents even accidental resolver/request spreads from persisting secrets.
         const identity = (value: any) => value?.id == null ? undefined : { id: String(value.id), ...(value.name == null ? {} : { name: String(value.name) }) };
         const actor = context.actor || (context.apiKey ? { type: "apiKey", ...identity(context.apiKey) } :
             context.user ? { type: "user", ...identity(context.user) } : { type: "unknown" });
         const source = input.source || context.source || (request ? { type: "http" as const, name: request.method } : { type: "model" as const });
         const fields: Record<string, unknown> = {};
-        const reserved = new Set(["_id", "__proto__", "prototype", "constructor", "fields", "target", "version", "eventId", "timestamp", "operationId", "actor", "action", "model", "collection", "connection", "recordId", "recordName", "previousRecordName", "changes", "truncation", "operation", "user", "apiKey", "session", "application", "tenant", "environment", "requestId", "source"]);
+        const reserved = new Set(["execution", "agent", "conversation", "ai", "tool", "apiFunction", "queueJob", "_id", "__proto__", "prototype", "constructor", "fields", "target", "version", "eventId", "timestamp", "operationId", "actor", "action", "model", "collection", "connection", "recordId", "recordName", "previousRecordName", "changes", "truncation", "operation", "user", "apiKey", "session", "application", "tenant", "environment", "requestId", "source"]);
         const fieldBudget = new DataActivityBudget(dataActivityLimits(this.config()).maxEventBytes);
         for (const key of this.config().contextFields || []) {
             if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || reserved.has(key) || this.excluded([key], [])) continue;
@@ -188,6 +203,9 @@ export class DataActivity {
             }
         }
         return {
+            ...provenance, queueJob,
+            execution: provenance.execution || (provenance.agent ? { type: "agent", via: "agent" } : queueJob ? { type: "system", via: "job" }
+                : context.user && !context.apiKey ? { type: "user", via: "http" } : { type: "unknown" }),
             fields,
             target: context.target,
             actor: { type: ["user", "apiKey", "system", "unknown"].includes(actor.type) ? actor.type as any : "unknown",
