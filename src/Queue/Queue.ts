@@ -3,7 +3,8 @@ import { QueueWorkerCapacity } from "./QueueWorkerCapacity";
 import { QueueExecutionContext } from "./QueueExecutionContext";
 import { ErrorHandler } from "../ErrorHandling/ErrorHandler";
 import crypto from "crypto";
-import {DBConnection} from "../Database/DBConnection";
+import type { DocumentCollection } from "../Database/DatabaseAdapter";
+import { DBConnection } from "../Database/DBConnection";
 import {QueueJobsRegisty} from "./QueueJobsRegisty";
 import { QueueRetryLimitError } from "./QueueRetryLimitError";
 import { QueueRetryPolicy, QueueRetryOptions } from "./QueueRetryPolicy";
@@ -13,7 +14,8 @@ import { QueueRetryPolicy, QueueRetryOptions } from "./QueueRetryPolicy";
 export class Queue {
     private static timer: ReturnType<typeof setInterval> | undefined;
     private static running: Promise<void> | undefined;
-    private static controllers = new Set<AbortController>();
+    private static controller: AbortController | undefined;
+    private static readonly polls = new WeakMap<AbortSignal, { jobs?: Promise<DocumentCollection> }>();
     private static worker = "embedded-" + crypto.randomUUID();
 
     private static async collection() {return (await DBConnection.getDocumentStore()).collection("queue_jobs");}
@@ -25,13 +27,33 @@ export class Queue {
         return jobs.findOne({_id:id});
     }
 
-    static start(jobclasses:string[], intervalMs=1000) {
-        if(this.timer)return;
-        const tick=()=>{if(!this.running)this.running=this.runOnce(jobclasses).catch(error => ErrorHandler.report(error, { scope: "job", source: "queue.embedded.poll", job: { worker: this.worker } })).finally(()=>{this.running=undefined;});};
-        this.timer=setInterval(tick,intervalMs);this.timer.unref();tick();
+    static start(jobclasses: string[], intervalMs = 1000) {
+        if (this.timer) return;
+        const controller = new AbortController();
+        this.controller = controller;
+        const tick = () => {
+            if (controller.signal.aborted || this.running) return;
+            this.running = this.runOnce(jobclasses, controller.signal)
+                .catch(error => ErrorHandler.report(error, { scope: "job", source: "queue.embedded.poll", job: { worker: this.worker } }))
+                .finally(() => {
+                    this.running = undefined;
+                });
+        };
+        this.timer = setInterval(tick, intervalMs);
+        this.timer.unref();
+        if (this.running) void this.running.then(tick, tick);
+        else tick();
     }
 
-    static async stop(){if(this.timer)clearInterval(this.timer);this.timer=undefined;for (const controller of this.controllers) controller.abort();await this.running;}
+    static async stop() {
+        if (this.timer) clearInterval(this.timer);
+        this.timer = undefined;
+        const controller = this.controller;
+        this.controller = undefined;
+        controller?.abort();
+        await this.running;
+    }
+
     /** Independent bounded worker pool. Draining stops claims and lets active jobs finish. */
     static createWorker(jobclasses: string[], options: {concurrency?: number; intervalMs?: number; maxLoadPerCpu?: number; maxMemoryMB?: number} = {}) {
         QueueWorkerCapacity.validate(options);
@@ -45,7 +67,9 @@ export class Queue {
         const active = new Set<Promise<void>>();
         let stopped = false;
         const tick = () => {
-            if (stopped) return;
+            if (stopped || active.size >= concurrency) return;
+            // Only slots admitted on this tick share lease recovery. Claims stay independent.
+            this.polls.set(controller.signal, {});
             while (active.size < concurrency && QueueWorkerCapacity.available(options)) {
                 const work = QueueExecutionContext.withDrainSignal(drain.signal, () => this.runOnce(jobclasses, controller.signal))
                     .catch(error => ErrorHandler.report(error, {scope: "job", source: "queue.embedded.poll"}))
@@ -53,6 +77,7 @@ export class Queue {
                     .finally(() => { active.delete(work); });
                 active.add(work);
             }
+            this.polls.delete(controller.signal);
         };
         const timer = setInterval(tick, intervalMs);
         timer.unref();
@@ -68,29 +93,56 @@ export class Queue {
         };
     }
 
-    static async runOnce(jobclasses:string[], signal?: AbortSignal) {
-        if (signal?.aborted || QueueExecutionContext.drainSignal?.aborted) return;
-        const jobs=await this.collection(),now=new Date();
-        await jobs.updateMany({status:"running",embedded_queue:true,lease_until:{$lt:now}},{$set:{status:"pending",worker:null,recovered:true}});
-        const token=crypto.randomUUID();
+    private static async recoverExpiredJobs() {
+        const jobs = await this.collection();
+        await jobs.updateMany(
+            { status: "running", embedded_queue: true, lease_until: { $lt: new Date() } },
+            { $set: { status: "pending", worker: null, recovered: true } }
+        );
+        return jobs;
+    }
+
+    static async runOnce(jobclasses: string[], signal?: AbortSignal) {
+        const stopping = () => signal?.aborted || QueueExecutionContext.drainSignal?.aborted;
+        if (stopping()) return;
+
+        const poll = signal && this.polls.get(signal);
+        const recovery = poll?.jobs ?? this.recoverExpiredJobs();
+        const joining = Boolean(poll?.jobs);
+        if (poll) poll.jobs = recovery;
+        // Only the first slot reports a shared recovery failure.
+        const jobs = await (joining ? recovery.catch(() => null) : recovery);
+        if (!jobs || stopping()) return;
+
+        const now = new Date();
+        const token = crypto.randomUUID();
         const claimed=await jobs.findOneAndUpdate({status:"pending",jobclass:{$in:jobclasses},$or:[{not_before:null},{not_before:{$lte:now}}]},{$set:{status:"running",worker:this.worker,embedded_queue:true,lease_token:token,lease_until:new Date(Date.now()+60000),started_at:now}},{sort:{priority:-1,created_at:1},returnDocument:"after"});
         const job=claimed;
         if(!job)return;
-        if (signal?.aborted || QueueExecutionContext.drainSignal?.aborted) {
-            await jobs.updateOne({_id:job._id,lease_token:token,status:"running"},{$set:{status:"pending",worker:null,started_at:null,lease_token:null,lease_until:null}});
-            return;
-        }
+        const filter = { _id: job._id, lease_token: token, status: "running" };
+        const release = async (restore = {}) => {
+            await jobs.updateOne(filter, {
+                $set: { status: "pending", worker: null, started_at: null, lease_token: null, lease_until: null, ...restore },
+            });
+        };
+        if (stopping()) return release();
+
         return ErrorHandler.withContext({ scope: "job", operationId: token, source: "queue.embedded", job: { id: String(job._id), number: job.number, jobclass: job.jobclass, worker: this.worker, attempt: QueueRetryPolicy.attempts(job) + 1 } }, async () => {
-            const filter={_id:job._id,lease_token:token,status:"running"};
-            const controller=new AbortController();this.controllers.add(controller);
+            const controller = new AbortController();
             const abort = () => controller.abort();
             signal?.addEventListener("abort", abort, {once:true});
             if (signal?.aborted) controller.abort();
             const heartbeat=setInterval(()=>{void jobs.updateOne(filter,{$set:{lease_until:new Date(Date.now()+60000)}}).then((result:any)=>{if(!result.matchedCount)controller.abort();}).catch(()=>controller.abort());},15000);heartbeat.unref();
             const owner = { worker: this.worker, instance: this.worker, pid: process.pid, generation: this.worker };
-            job.handoffs = QueueHandoff.resume(job.handoffs, owner, now);
             const previousAttempts = QueueRetryPolicy.attempts(job);
             const previousFailures = QueueRetryPolicy.failures(job);
+            // A shutdown during reservation must not consume an attempt or complete a handoff.
+            const previous = {
+                attempts_made: previousAttempts,
+                first_started_at: job.first_started_at ?? null,
+                handoffs: job.handoffs ?? [],
+            };
+            job.handoffs = QueueHandoff.resume(job.handoffs, owner, now);
             job.first_started_at = QueueRetryPolicy.startedAt(job, now);
             job.attempts_made = previousAttempts + 1;
             let policy: QueueRetryOptions | null = null;
@@ -104,9 +156,12 @@ export class Queue {
                     handoffs: job.handoffs,
                 } });
                 if (!reserved.matchedCount) return;
+                if (controller.signal.aborted || stopping()) return release(previous);
                 const Handler = QueueJobsRegisty.getJobOrFail(job.jobclass);
                 handler = new Handler();
-                policy = QueueRetryPolicy.resolve(job.jobclass, Handler, await handler.retryPolicy?.(job));
+                const runtime = await handler.retryPolicy?.(job);
+                if (controller.signal.aborted || stopping()) return release(previous);
+                policy = QueueRetryPolicy.resolve(job.jobclass, Handler, runtime);
                 if (job.retry_exhaustion_attempts) throw new QueueRetryLimitError("Retry exhaustion finalization pending.");
                 QueueRetryPolicy.assertCanRun(policy, job, previousAttempts, now);
                 const result = await ErrorHandler.withContext({ scope: "job", operationId: token, source: "queue.embedded", job: { id: String(job._id), number: job.number, jobclass: job.jobclass, worker: this.worker, attempt: job.attempts_made } }, () => QueueExecutionContext.run(job.execution_context, () => handler.handle({ ...job, signal: controller.signal })));
@@ -161,7 +216,10 @@ export class Queue {
                     retry_exhaustion_error: finalizationFailed ? "Queue exhaustion finalization failed. See the domain status for details." : null,
                     error: recovered ? null : retryAt ? "Queue job will be retried." : "Queue job failed or reached its retry limit. See the domain status for details.",
                 } });
-            } finally {clearInterval(heartbeat);this.controllers.delete(controller);signal?.removeEventListener("abort", abort);}
+            } finally {
+                clearInterval(heartbeat);
+                signal?.removeEventListener("abort", abort);
+            }
         });
     }
 }

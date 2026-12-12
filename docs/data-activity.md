@@ -223,7 +223,9 @@ const restoredText = applyDataActivityTextPatch(newText, change.patch!, true);
 ```
 
 Applying a patch to the wrong text throws. Text diff computation uses a bounded
-Myers algorithm. Large rewrites beyond its edit budget use one replacement span
+Myers algorithm with a shared search budget across fields. After each change,
+the event budget is checked before starting the next diff. Large rewrites beyond
+the search budget use one reversible replacement span
 with the common prefix/suffix omitted, keeping computation bounded. No extra diff
 package is required.
 
@@ -264,16 +266,35 @@ baseline is consumed once; subsequent siblings and atomic operations invalidate
 it. Final persisted state is always read again, because custom handlers may write
 after a nested Model method returns. Completed/asynchronous scopes never share
 snapshots. This reduces a simple nested update from four activity reads to three;
-DataBuilder also reuses its already loaded starting document. As with all snapshot
-capture, this is an observation of the outer operation, not transactional isolation.
+DataBuilder reuses the raw starting document for plain forms, filters,
+sorting and pagination. Structured forms keep the original document before
+expanding legacy dotted fields. For aggregations that can change the document
+shape, DataBuilder loads a bounded raw snapshot or reuses the persistence
+observer's raw document. Virtual fields and filtered relations stay out of the diff.
+
+### Concurrent writes
+
+An in-flight registry detects overlapping captures for the same database,
+collection, key and ID inside one process. It releases entries when a write ends,
+including failed writes. Nested calls in one handler keep their shared baseline.
+Standard updates also check changed paths against the written values. Guarded
+DataBuilder updates compare the generated revision against the stored revision.
+When ownership of the observed values is uncertain, the event retains the actor,
+operation and record ID with `truncation.reason = "concurrentWrite"` and omits the
+field diff and record names. Consumers should avoid inferring content from these
+events. No lock or retry is added to the business write. Concurrent writers in
+different processes modifying the same field before the first write commits
+may still share an outdated baseline when the write has no revision guard.
 
 By default, snapshot limits bound capture processing and storage, not the database
 driver's initial document transfer. Applications can configure `readSnapshot` as
 a database adapter: it receives collection, connection, primary key, ID and
 `maxBytes`, and returns `{ exists, data?, limited? }`. A server-side size check can
 return `{ exists: true, limited: true }` without transferring the full document.
-It must distinguish absence from omitted content. Explicit custom write loaders
-(including DataBuilder's supplied store) retain precedence. Disable capture
+It must distinguish absence from omitted content. DataBuilder passes
+`primaryKeyPlain: true` for string IDs. The configured adapter handles DataBuilder
+snapshots on the form connection. Without it, DataBuilder uses its supplied store.
+Explicit custom write loaders retain precedence. Disable capture
 on high-frequency technical Models with `__dataActivity = false`; simply excluding
 all their fields would still perform snapshot reads. Log writes remain awaited.
 
@@ -298,7 +319,11 @@ MongoDBModel that override Core write methods. It wraps their own instance
 `updateManyWhere`, `updateReturning`, `findOneAndUpdate`, `deleteOneWhere` and
 `deleteManyWhere` methods without altering their database operations or results.
 It captures single-record CRUD details and records conditional/bulk writes as
-operations; bulk creation does not copy the inserted documents into the log.
+operations. A successful `updateOneWhere` or `deleteOneWhere` with an exact
+primary key (including `$eq`) can use that ID without another query. Updates
+require one modified document, deletes require one deletion, and upserts use
+the returned ID. Bulk filters and unsuccessful matches do not infer IDs.
+Bulk creation omits the inserted documents from the log.
 Inherited Core methods do not need registration. Further subclasses that override
 these methods themselves must also be registered or call the registered base.
 
@@ -432,3 +457,32 @@ __ai = {
 ```
 
 `modelAiContext(Event)` returns normalized guidance with each text capped at 2,000 characters. `botContext: false` excludes the model from activity-based bot checks. `__ai` is framework metadata and is not saved with records. Bot review, source authorization, opt-out and scheduling live in `@webtypen/webframez-ai`; this declaration alone does not enable logging or expose model data to an agent.
+
+## Monitoring and archive preparation
+
+Read `DataActivity.statistics()` in the existing internal metrics collector.
+Counters are per process since startup. Collect deltas for `written`, `failed`,
+`snapshotLimit`, `changesLimit`, `eventLimit` and `concurrentWrite`. Failures also
+go through `ErrorHandler`. Counters contain no document or identity fields.
+The simplebis and ZiFF `data-activity:inspect` console diagnostics report sampled
+BSON bytes and truncation counts for the requested window.
+
+Use these MongoDB-only operations from an authorized operator process. They
+cover the entire configured activity collection, including all tenants. Keep the
+results off client and agent endpoints. Storage statistics need `collStats`
+access. No scheduler, TTL, export or deletion is installed.
+
+```ts
+const sizes = await DataActivityEntry.storageSummary();
+const cutoff = new Date("2025-01-01T00:00:00Z");
+const page = await DataActivityEntry.archivePlan(cutoff, { limit: 500 });
+```
+
+Storage figures distinguish logical BSON bytes, allocated storage and index
+bytes. Archive planning scans at most `limit + 1` MongoDB ObjectIds in index
+order and counts only valid timestamps strictly before the chosen cutoff.
+The result contains `examined`, `eligible`, `bytes` and `nextId`. For another
+page, supply the same cutoff with `afterId: page.nextId` while the cursor is
+non-null, even when a page has zero eligible entries. This live estimate
+requires the standard MongoDB ObjectId key. Plan copies separately, verify
+counts and restore capability and retain the original records.

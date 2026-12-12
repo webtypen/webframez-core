@@ -3,7 +3,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.dataActivityChanges = exports.applyDataActivityTextPatch = exports.createDataActivityTextPatch = void 0;
+exports.dataActivityChanges = exports.DataActivityEventLimitError = exports.applyDataActivityTextPatch = exports.createDataActivityTextPatch = void 0;
 const crypto_1 = require("crypto");
 const isEqual_1 = __importDefault(require("lodash/isEqual"));
 const isPlainObject_1 = __importDefault(require("lodash/isPlainObject"));
@@ -11,6 +11,11 @@ const DataActivityLimits_1 = require("./DataActivityLimits");
 const hash = (value) => (0, crypto_1.createHash)("sha256").update(value).digest("hex");
 /** Bounded Myers diff. Large rewrites fall back to one trimmed replacement. */
 function createDataActivityTextPatch(before, after) {
+    return textPatch(before, after, { remaining: 65536 });
+}
+exports.createDataActivityTextPatch = createDataActivityTextPatch;
+/** Bound search work across the entire event. A trimmed single edit is still reversible. */
+function textPatch(before, after, work) {
     var _a, _b, _c, _d, _e, _f, _g;
     const originalA = Array.from(before), originalB = Array.from(after);
     let start = 0, end = 0;
@@ -21,12 +26,16 @@ function createDataActivityTextPatch(before, after) {
         end++;
     const offsetBase = originalA.slice(0, start).join("").length;
     const a = originalA.slice(start, originalA.length - end), b = originalB.slice(start, originalB.length - end);
-    const alphabet = new Set(a);
-    const canShareText = !a.length || !b.length || b.some(character => alphabet.has(character));
+    const alphabet = work.remaining > 0 ? new Set(a) : undefined;
+    const canShareText = alphabet && a.length && b.length && b.some(character => alphabet.has(character));
     const trace = [];
     let frontier = new Map([[1, 0]]);
     let steps;
     search: for (let distance = 0; canShareText && distance <= Math.min(a.length + b.length, 256); distance++) {
+        // Each layer copies the previous frontier and visits distance + 1 diagonals.
+        work.remaining -= frontier.size + distance + 1;
+        if (work.remaining < 0)
+            break;
         trace.push(new Map(frontier));
         for (let diagonal = -distance; diagonal <= distance; diagonal += 2) {
             let x = diagonal === -distance || (diagonal !== distance &&
@@ -34,6 +43,8 @@ function createDataActivityTextPatch(before, after) {
                 ? (_c = frontier.get(diagonal + 1)) !== null && _c !== void 0 ? _c : 0 : ((_d = frontier.get(diagonal - 1)) !== null && _d !== void 0 ? _d : 0) + 1;
             let y = x - diagonal;
             while (x < a.length && y < b.length && a[x] === b[y]) {
+                if (--work.remaining < 0)
+                    break search;
                 x++;
                 y++;
             }
@@ -84,7 +95,6 @@ function createDataActivityTextPatch(before, after) {
     }
     return { version: 1, beforeLength: before.length, afterLength: after.length, beforeHash: hash(before), afterHash: hash(after), edits };
 }
-exports.createDataActivityTextPatch = createDataActivityTextPatch;
 function applyDataActivityTextPatch(value, patch, reverse = false) {
     if (patch.version !== 1 || hash(value) !== (reverse ? patch.afterHash : patch.beforeHash))
         throw new Error("DataActivity text patch base does not match.");
@@ -104,7 +114,23 @@ function applyDataActivityTextPatch(value, patch, reverse = false) {
     return result;
 }
 exports.applyDataActivityTextPatch = applyDataActivityTextPatch;
-function dataActivityChanges(before, after, threshold, maxChanges = 100, maxTextDiffLength = 16 * 1024) {
+class DataActivityEventLimitError extends DataActivityLimits_1.DataActivityLimitError {
+}
+exports.DataActivityEventLimitError = DataActivityEventLimitError;
+function dataActivityChanges(before, after, threshold, maxChanges = 100, maxTextDiffLength = 16 * 1024, maxEventBytes = 64 * 1024) {
+    const work = { remaining: 65536 };
+    const budget = new DataActivityLimits_1.DataActivityBudget(maxEventBytes);
+    const add = (change) => {
+        try {
+            budget.check(change);
+        }
+        catch (error) {
+            if (!(error instanceof DataActivityLimits_1.DataActivityLimitError))
+                throw error;
+            throw new DataActivityEventLimitError("Activity payload limit.");
+        }
+        changes.push(change);
+    };
     const changes = [];
     const visit = (left, right, path, hasLeft = true, hasRight = true) => {
         if (hasLeft && hasRight && (0, isEqual_1.default)(left, right))
@@ -118,10 +144,10 @@ function dataActivityChanges(before, after, threshold, maxChanges = 100, maxText
         }
         else if (typeof left === "string" && typeof right === "string" && Math.max(left.length, right.length) >= threshold
             && Math.max(left.length, right.length) <= maxTextDiffLength) {
-            changes.push({ path, kind: "text", patch: createDataActivityTextPatch(left, right) });
+            add({ path, kind: "text", patch: textPatch(left, right, work) });
         }
         else {
-            changes.push(Object.assign(Object.assign({ path, kind: !hasLeft ? "add" : !hasRight ? "remove" : "replace" }, (hasLeft ? { before: left } : {})), (hasRight ? { after: right } : {})));
+            add(Object.assign(Object.assign({ path, kind: !hasLeft ? "add" : !hasRight ? "remove" : "replace" }, (hasLeft ? { before: left } : {})), (hasRight ? { after: right } : {})));
         }
     };
     visit(before, after, []);

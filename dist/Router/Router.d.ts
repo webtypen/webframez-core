@@ -12,6 +12,11 @@ type RouteObject = {
     };
     params?: object;
 };
+type RouteStore = Record<string, RouteObject[]>;
+type RouteParameter = {
+    name: string;
+    defaultValue: string | null;
+};
 type MiddlewareRejectSignal = {
     __middlewareReject: true;
     reason?: any;
@@ -37,42 +42,25 @@ declare class RouterFacade {
      */
     mode: any | null;
     maxRequestBodySizeBytes: number | null;
-    /**
-     * GET Route Store
-     */
-    routesGET: {
-        [key: string]: RouteObject[];
-    };
-    /** Explicit HEAD routes, with the same middleware and domain matching as GET. */
-    routesHEAD: {
-        [key: string]: RouteObject[];
-    };
-    /**
-     * POST Route Store
-     */
-    routesPOST: {
-        [key: string]: RouteObject[];
-    };
-    /**
-     * PUT Route Store
-     */
-    routesPUT: {
-        [key: string]: RouteObject[];
-    };
-    /**
-     * PATCH Route Store
-     */
-    routesPATCH: {
-        [key: string]: RouteObject[];
-    };
-    /**
-     * DELETE Route Store
-     */
-    routesDELETE: {
-        [key: string]: RouteObject[];
-    };
-    private routeRegexCache;
+    private routeIndexes;
+    private routeStores;
+    private domainFilters;
+    private routePatternCache;
     private domainRegexCache;
+    private createRouteStores;
+    private exposeRouteStore;
+    get routesGET(): RouteStore;
+    set routesGET(routes: RouteStore);
+    get routesHEAD(): RouteStore;
+    set routesHEAD(routes: RouteStore);
+    get routesPOST(): RouteStore;
+    set routesPOST(routes: RouteStore);
+    get routesPUT(): RouteStore;
+    set routesPUT(routes: RouteStore);
+    get routesPATCH(): RouteStore;
+    set routesPATCH(routes: RouteStore);
+    get routesDELETE(): RouteStore;
+    set routesDELETE(routes: RouteStore);
     /**
      * Load the application-routes
      */
@@ -95,6 +83,8 @@ declare class RouterFacade {
      * @param options
      */
     register(type: string, path: string, component: any, options: object): void;
+    private indexRouteGroup;
+    private routeCandidates;
     /**
      * Loads the matching route based on the request-url
      *
@@ -110,15 +100,18 @@ declare class RouterFacade {
      */
     extractParams(path: string, match: any): any;
     escapeRegexPart(value: string): string;
-    buildRouteRegex(path: string): RegExp;
-    private getRouteRegex;
+    buildRouteRegex(path: string, parameters?: RouteParameter[]): RegExp;
+    private getRoutePattern;
     private getDomainRegex;
     normalizeDomainString(value: string): string | null;
     getRequestHostCandidates(request?: Request): string[];
     getRouteDomainFilters(routeObj: RouteObject): string[];
+    private cachedDomainFilters;
     buildDomainRegex(domainFilter: string): RegExp;
     matchDomainFilter(hostname: string, domainFilter: string): RouteDomainMatchResult;
-    resolveDomainMatch(routeObj: RouteObject, request?: Request): RouteDomainMatchResult;
+    resolveDomainMatch(routeObj: RouteObject, request?: Request, lookup?: {
+        hosts?: string[];
+    }): RouteDomainMatchResult;
     applyDomainMatchToRequest(request: Request, domainMatch: RouteDomainMatchResult): void;
     createMiddlewareRejectSignal(reason?: any, body?: any): MiddlewareRejectSignal;
     isMiddlewareRejectSignal(error: any): error is MiddlewareRejectSignal;
@@ -150,17 +143,33 @@ declare class RouterFacade {
     parseRequestBody(req: IncomingMessage): Promise<unknown>;
     handleReturn(request: Request, response: Response, body: any): {
         statusCode: number;
-        body: any;
         headers: {
             [key: string]: any;
         };
+        body: string;
+        isBase64Encoded?: undefined;
+    } | {
+        statusCode: number;
+        headers: {
+            [key: string]: any;
+        };
+        body: string;
+        isBase64Encoded: boolean;
     } | undefined;
     handleError(request: Request, response: Response, statusCode: number, error: Error | string): {
         statusCode: number;
-        body: any;
         headers: {
             [key: string]: any;
         };
+        body: string;
+        isBase64Encoded?: undefined;
+    } | {
+        statusCode: number;
+        headers: {
+            [key: string]: any;
+        };
+        body: string;
+        isBase64Encoded: boolean;
     } | undefined;
 }
 export declare const Router: RouterFacade;

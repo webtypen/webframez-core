@@ -308,40 +308,29 @@ export class Datatable {
     }
 
     async getAggregation(req: Request) {
-        const prefix: any = [];
+        const prefix: any[] = [];
+        const suffix: any[] = [];
         if (this.defaultUnwind && this.defaultUnwind.trim() !== "") {
             prefix.push({ $unwind: this.defaultUnwind });
         }
 
         const aggr = typeof this.aggregation === "function" ? await this.aggregation(req, await this.getColumnContext(req)) : this.aggregation;
-        if (this.autoApplyFilter && req.body.filter && typeof req.body.filter === "object") {
-            const filterMatch = await this.getFilterMatch(req, req.body.filter);
-            if (this.autoApplyFilter === "begin") {
-                return filterMatch && Object.keys(filterMatch).length > 0
-                    ? [...prefix, { $match: { ...filterMatch } }, ...aggr]
-                    : [...prefix, ...aggr];
-            } else if (this.autoApplyFilter === "end") {
-                return filterMatch && Object.keys(filterMatch).length > 0
-                    ? [...prefix, ...aggr, { $match: { ...filterMatch } }]
-                    : [...prefix, ...aggr];
-            }
-        } else if (this.autoApplySearch && req.body.search && typeof req.body.search === "object") {
-            const filterMatch = await this.getFilterMatch(req, req.body.search);
-            if (this.autoApplySearch === "begin") {
-                return filterMatch && Object.keys(filterMatch).length > 0
-                    ? [...prefix, { $match: { ...filterMatch } }, ...aggr]
-                    : [...prefix, ...aggr];
-            } else if (this.autoApplySearch === "end") {
-                return filterMatch && Object.keys(filterMatch).length > 0
-                    ? [...prefix, ...aggr, { $match: { ...filterMatch } }]
-                    : [...prefix, ...aggr];
-            }
+        const conditions = [
+            [this.autoApplyFilter, req.body?.filter],
+            [this.autoApplySearch, req.body?.search],
+        ] as const;
+        for (const [position, entries] of conditions) {
+            if ((position !== "begin" && position !== "end") || !entries || typeof entries !== "object") continue;
+            const match = await this.getFilterMatch(req, entries);
+            if (!match || Object.keys(match).length === 0) continue;
+
+            // Separate matches keep both constraints when filter and search target the same field.
+            const stages = position === "begin" ? prefix : suffix;
+            stages.push({ $match: { ...match } });
         }
 
-        if (prefix && prefix.length > 0) {
-            return [...prefix, ...aggr];
-        }
-        return aggr;
+        if (!prefix.length && !suffix.length) return aggr ?? [];
+        return [...prefix, ...(aggr ?? []), ...suffix];
     }
 
     async getSubAggregation(req: Request) {

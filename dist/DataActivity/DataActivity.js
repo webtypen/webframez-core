@@ -28,6 +28,7 @@ const async_hooks_1 = require("async_hooks");
 const crypto_1 = require("crypto");
 const cloneDeep_1 = __importDefault(require("lodash/cloneDeep"));
 const get_1 = __importDefault(require("lodash/get"));
+const isEqual_1 = __importDefault(require("lodash/isEqual"));
 const Config_1 = require("../Config");
 const DBConnection_1 = require("../Database/DBConnection");
 const ErrorHandler_1 = require("../ErrorHandling/ErrorHandler");
@@ -41,6 +42,10 @@ function options(value) {
 }
 /** Fail-open activity capture. It never changes a write's filter, validation or return value. */
 class DataActivity {
+    /** Process-local monotonic metrics for an existing monitoring endpoint. Never contains IDs or field values. */
+    static statistics() {
+        return Object.assign({}, this.counters);
+    }
     /** Opt driver Model subclasses with overriding write methods into passive capture. Register once at setup. */
     static instrumentModel(model) {
         if (this.instrumentedModels.has(model))
@@ -52,7 +57,9 @@ class DataActivity {
                 continue;
             const original = descriptor.value;
             Object.defineProperty(model.prototype, method, Object.assign(Object.assign({}, descriptor), { value: function (...args) {
-                    return DataActivity.track({ model: this, action: method === "delete" ? "delete" : "save" }, () => original.apply(this, args));
+                    return DataActivity.track({ model: this, action: method === "delete" ? "delete" : "save",
+                        values: () => { var _a; return method === "update" ? args[0] : method === "save" ? (_a = this.getModelData) === null || _a === void 0 ? void 0 : _a.call(this) : undefined; },
+                    }, () => original.apply(this, args));
                 } }));
         }
         for (const method of ["create", "createMany", "updateOneWhere", "updateManyWhere", "updateReturning", "findOneAndUpdate", "deleteOneWhere", "deleteManyWhere"]) {
@@ -107,8 +114,11 @@ class DataActivity {
                     return { exists: data != null, data };
                 }
                 if (config.readSnapshot)
-                    return config.readSnapshot({ collection, connection, primaryKey, id,
-                        maxBytes: (0, DataActivityLimits_1.dataActivityLimits)(resolved).maxSnapshotBytes });
+                    return config.readSnapshot(Object.assign({ collection, connection, primaryKey, id, maxBytes: (0, DataActivityLimits_1.dataActivityLimits)(resolved).maxSnapshotBytes }, (input.primaryKeyPlain ? { primaryKeyPlain: true } : {})));
+                if (input.fallbackLoad) {
+                    const data = yield input.fallbackLoad(id);
+                    return { exists: data != null, data };
+                }
                 const store = yield DBConnection_1.DBConnection.getDocumentStore(connection);
                 const adapter = DBConnection_1.DBConnection.getIdAdapter(connection);
                 const data = yield store.collection(collection).findOne({ [primaryKey]: { $in: [id, String(id), adapter.normalize(id)] } });
@@ -217,6 +227,7 @@ class DataActivity {
     }
     static report(target, stage) {
         return __awaiter(this, void 0, void 0, function* () {
+            this.counters.failed++;
             // Never forward raw driver errors: they can contain the document or credentials.
             yield this.context.run(Object.assign(Object.assign({}, this.context.getStore()), { internal: true }), () => __awaiter(this, void 0, void 0, function* () {
                 try {
@@ -278,6 +289,9 @@ class DataActivity {
             yield this.context.run(Object.assign(Object.assign({}, this.context.getStore()), { internal: true }), () => __awaiter(this, void 0, void 0, function* () {
                 const store = yield DBConnection_1.DBConnection.getDocumentStore(config.connection || target.connection);
                 yield store.collection(config.collection || "data_activities").insertOne(event);
+                this.counters.written++;
+                if (event.truncation)
+                    this.counters[event.truncation.reason]++;
             }));
         });
     }
@@ -295,8 +309,55 @@ class DataActivity {
             }
         });
     }
+    /** Sibling requests may overlap. Nested handlers writing their own parent are one logical operation. */
+    static watch(state, id) {
+        const { connection, collection, primaryKey } = state.target;
+        const key = JSON.stringify([connection, collection, primaryKey, String(id)]);
+        const active = this.active.get(key) || new Set();
+        for (const other of active) {
+            let ancestor = state.parent;
+            while (ancestor && ancestor !== other)
+                ancestor = ancestor.parent;
+            if (!ancestor && !other.observed)
+                state.overlap = other.overlap = true;
+        }
+        active.add(state);
+        this.active.set(key, active);
+        return () => {
+            active.delete(state);
+            if (!active.size)
+                this.active.delete(key);
+        };
+    }
+    /** Reject post-images containing edits outside this write, including writes from other processes. */
+    static matchesWrite(values, after, builder, changes, exclusions, maxBytes) {
+        var _a, _b;
+        const revision = (_a = values.__builder) === null || _a === void 0 ? void 0 : _a.revision;
+        if (revision !== undefined && (builder === null || builder === void 0 ? void 0 : builder.revision) !== revision)
+            return false;
+        if (((_b = values.__builder) === null || _b === void 0 ? void 0 : _b.updated_at) instanceof Date && !(0, isEqual_1.default)(values.__builder.updated_at, builder === null || builder === void 0 ? void 0 : builder.updated_at))
+            return false;
+        const verified = new Set();
+        const budget = new DataActivityLimits_1.DataActivityBudget(maxBytes);
+        for (const { path } of changes) {
+            let length = path.length;
+            while (length && !Object.prototype.hasOwnProperty.call(values, path.slice(0, length).join(".")))
+                length--;
+            if (!length)
+                return false;
+            const parts = path.slice(0, length).map(String), key = parts.join(".");
+            if (verified.has(key))
+                continue;
+            const value = values[key], persisted = (0, get_1.default)(after, parts);
+            if (value !== persisted && !(value === undefined && persisted === null)
+                && !(0, isEqual_1.default)(this.clean(value, exclusions, parts, new Set(), false, budget), persisted))
+                return false;
+            verified.add(key);
+        }
+        return true;
+    }
     static track(input, write) {
-        var _a, _b, _c;
+        var _a;
         return __awaiter(this, void 0, void 0, function* () {
             if ((_a = this.context.getStore()) === null || _a === void 0 ? void 0 : _a.internal)
                 return write();
@@ -304,7 +365,7 @@ class DataActivity {
             try {
                 target = this.target(input);
             }
-            catch (_d) {
+            catch (_b) {
                 yield this.report(undefined, "configuration");
                 return write();
             }
@@ -320,6 +381,28 @@ class DataActivity {
             if (input.request)
                 scoped.requestId || (scoped.requestId = (0, crypto_1.randomUUID)());
             const state = { target, parent: this.writes.getStore(), pending: [] };
+            let release;
+            try {
+                const id = target.enabled ? target.id() : undefined;
+                if (id != null)
+                    release = this.watch(state, id);
+            }
+            catch (_c) {
+                yield this.report(target, "prepare");
+                return this.context.run(scoped, write);
+            }
+            try {
+                return yield this.capture(input, write, state, scoped, parentSnapshot);
+            }
+            finally {
+                release === null || release === void 0 ? void 0 : release();
+            }
+        });
+    }
+    static capture(input, write, state, scoped, parentSnapshot) {
+        var _a, _b, _c, _d;
+        return __awaiter(this, void 0, void 0, function* () {
+            const target = state.target;
             const limits = (0, DataActivityLimits_1.dataActivityLimits)(target.options), exclusions = target.options.excludeFields || [];
             const policy = JSON.stringify([exclusions, limits.maxSnapshotBytes]);
             // Consume once: subsequent siblings must observe the changes made by earlier writes.
@@ -374,7 +457,15 @@ class DataActivity {
             }
             state.closed = true;
             delete state.snapshot;
-            const id = (_b = target.id()) !== null && _b !== void 0 ? _b : result === null || result === void 0 ? void 0 : result[target.primaryKey];
+            let id;
+            try {
+                id = (_a = target.id()) !== null && _a !== void 0 ? _a : result === null || result === void 0 ? void 0 : result[target.primaryKey];
+            }
+            catch (_f) {
+                yield this.report(target, "commit");
+                yield this.flush(state);
+                return result;
+            }
             if (!capture) {
                 yield this.flush(state, target.enabled ? undefined : id);
                 return result;
@@ -384,7 +475,13 @@ class DataActivity {
                 try {
                     if (id == null)
                         throw new Error("Missing activity record ID.");
+                    const status = (_b = input.result) === null || _b === void 0 ? void 0 : _b.call(input);
+                    if ((status === null || status === void 0 ? void 0 : status.matchedCount) === 0 || (status === null || status === void 0 ? void 0 : status.modifiedCount) === 0 || (status === null || status === void 0 ? void 0 : status.deletedCount) === 0) {
+                        yield this.flush(state, id);
+                        return result;
+                    }
                     const afterSnapshot = yield target.load(id), after = afterSnapshot.data;
+                    state.observed = true;
                     // Missing/no-op writes and unsuccessful custom delete handlers are not changes.
                     if (input.action === "save" && !afterSnapshot.exists) {
                         yield this.flush(state);
@@ -407,28 +504,50 @@ class DataActivity {
                     const oldData = before;
                     const action = !beforeExists ? "create" : !afterSnapshot.exists ? "delete" : "update";
                     let changes, truncation;
-                    if (limited)
+                    const uncertain = input.revision ? ((_c = after === null || after === void 0 ? void 0 : after.__builder) === null || _c === void 0 ? void 0 : _c.revision) !== input.revision : state.overlap;
+                    if (uncertain)
+                        truncation = { reason: "concurrentWrite", omitted: ["changes", "recordName", "previousRecordName"] };
+                    else if (limited)
                         truncation = { reason: "snapshotLimit", omitted: ["changes", "recordName", "previousRecordName"] };
                     else if (action === "update") {
                         try {
-                            changes = (0, DataActivityDiff_1.dataActivityChanges)(oldData, newData, Math.max(1, (_c = target.options.textDiffThreshold) !== null && _c !== void 0 ? _c : 1024), limits.maxChanges, limits.maxTextDiffLength);
+                            changes = (0, DataActivityDiff_1.dataActivityChanges)(oldData, newData, Math.max(1, (_d = target.options.textDiffThreshold) !== null && _d !== void 0 ? _d : 1024), limits.maxChanges, limits.maxTextDiffLength, limits.maxEventBytes);
                         }
                         catch (error) {
                             if (!(error instanceof DataActivityLimits_1.DataActivityLimitError))
                                 throw error;
-                            truncation = { reason: "changesLimit", omitted: ["changes"] };
+                            truncation = error instanceof DataActivityDiff_1.DataActivityEventLimitError
+                                ? { reason: "eventLimit", omitted: ["changes"] }
+                                : { reason: "changesLimit", omitted: ["changes"] };
                         }
                     }
                     if (changes && !changes.length) {
                         yield this.flush(state, id);
                         return result;
                     }
-                    const recordName = limited ? undefined : this.recordName(action === "delete" ? oldData : newData, target.options.nameFields || []);
-                    const oldName = limited ? undefined : this.recordName(oldData, target.options.nameFields || []);
+                    if (changes && input.values) {
+                        const values = input.values();
+                        try {
+                            if (values && !this.matchesWrite(values, newData, after === null || after === void 0 ? void 0 : after.__builder, changes, exclusions, limits.maxSnapshotBytes)) {
+                                changes = undefined;
+                                truncation = { reason: "concurrentWrite", omitted: ["changes", "recordName", "previousRecordName"] };
+                            }
+                        }
+                        catch (error) {
+                            if (!(error instanceof DataActivityLimits_1.DataActivityLimitError))
+                                throw error;
+                            changes = undefined;
+                            limited = true;
+                            truncation = { reason: "snapshotLimit", omitted: ["changes", "recordName", "previousRecordName"] };
+                        }
+                    }
+                    const hideNames = limited || (truncation === null || truncation === void 0 ? void 0 : truncation.reason) === "concurrentWrite";
+                    const recordName = hideNames ? undefined : this.recordName(action === "delete" ? oldData : newData, target.options.nameFields || []);
+                    const oldName = hideNames ? undefined : this.recordName(oldData, target.options.nameFields || []);
                     yield this.append(target, input, identity, Object.assign(Object.assign(Object.assign({ action, recordId: String(id), recordName }, (action === "update" && oldName !== recordName ? { previousRecordName: oldName } : {})), (changes ? { changes } : {})), (truncation ? { truncation } : {})));
                     logged = true;
                 }
-                catch (_f) {
+                catch (_g) {
                     yield this.report(target, "commit");
                 }
             }
@@ -454,10 +573,21 @@ class DataActivity {
             }
             if (!target.enabled)
                 return write();
+            let filterId;
             let identity, cleanFilter, cleanUpdate, truncation;
             try {
                 identity = yield this.identity(input);
                 const exclusions = target.options.excludeFields || [];
+                if (method === "updateOneWhere" || method === "deleteOneWhere") {
+                    const value = Object.prototype.hasOwnProperty.call(filter !== null && filter !== void 0 ? filter : {}, target.primaryKey) ? filter[target.primaryKey] : undefined;
+                    const key = value && typeof value === "object" && Object.keys(value).length === 1
+                        && Object.prototype.hasOwnProperty.call(value, "$eq") ? value.$eq : value;
+                    if (typeof key === "string" && key.length || Number.isFinite(key))
+                        filterId = String(key);
+                    else if (((key === null || key === void 0 ? void 0 : key._bsontype) === "ObjectId" || (key === null || key === void 0 ? void 0 : key._bsontype) === "ObjectID") && typeof key.toHexString === "function") {
+                        filterId = key.toHexString();
+                    }
+                }
                 const budget = new DataActivityLimits_1.DataActivityBudget((0, DataActivityLimits_1.dataActivityLimits)(target.options).maxSnapshotBytes);
                 cleanFilter = method.startsWith("query.") ? {
                     database: filter.database,
@@ -489,7 +619,13 @@ class DataActivity {
                             if (typeof (result === null || result === void 0 ? void 0 : result[key]) === "number" || typeof (result === null || result === void 0 ? void 0 : result[key]) === "boolean")
                                 summary[key] = result[key];
                         }
-                    const id = method === "findOneAndUpdate" || method === "updateReturning" ? result === null || result === void 0 ? void 0 : result[target.primaryKey] : (_b = result === null || result === void 0 ? void 0 : result.upsertedId) !== null && _b !== void 0 ? _b : target.id();
+                    let id = target.id();
+                    if (method === "findOneAndUpdate" || method === "updateReturning")
+                        id = result === null || result === void 0 ? void 0 : result[target.primaryKey];
+                    else if (method === "updateOneWhere" || method === "deleteOneWhere") {
+                        const changed = method === "updateOneWhere" ? (result === null || result === void 0 ? void 0 : result.modifiedCount) === 1 : (result === null || result === void 0 ? void 0 : result.deletedCount) === 1;
+                        id = (result === null || result === void 0 ? void 0 : result.acknowledged) === false ? undefined : (_b = result === null || result === void 0 ? void 0 : result.upsertedId) !== null && _b !== void 0 ? _b : (changed ? filterId : undefined);
+                    }
                     yield this.append(target, input, identity, Object.assign(Object.assign(Object.assign({ action: "operation" }, (id == null ? {} : { recordId: String(id) })), { operation: Object.assign(Object.assign({ method, filter: cleanFilter }, (cleanUpdate === undefined ? {} : { update: cleanUpdate })), { result: summary }) }), (truncation ? { truncation } : {})));
                 }
                 catch (_d) {
@@ -503,4 +639,6 @@ class DataActivity {
 exports.DataActivity = DataActivity;
 DataActivity.context = new async_hooks_1.AsyncLocalStorage();
 DataActivity.writes = new async_hooks_1.AsyncLocalStorage();
+DataActivity.active = new Map();
+DataActivity.counters = { written: 0, failed: 0, snapshotLimit: 0, changesLimit: 0, eventLimit: 0, concurrentWrite: 0 };
 DataActivity.instrumentedModels = new WeakSet();

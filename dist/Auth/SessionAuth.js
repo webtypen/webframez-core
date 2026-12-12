@@ -12,6 +12,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.SessionAuth = void 0;
 const crypto_1 = require("crypto");
 const DBConnection_1 = require("../Database/DBConnection");
+const ErrorHandler_1 = require("../ErrorHandling/ErrorHandler");
 const AuthSecurity_1 = require("./AuthSecurity");
 function publicSession(record) {
     return Object.assign(Object.assign({ id: String(record._id), subject: String(record._subject), issuer: record.issuer, audience: record.audience, scope: record.scope, environment: record.environment, createdAt: record.createdAt, expiresAt: record.expiresAt, parent: record.parent }, (record.userAgent !== undefined ? { userAgent: record.userAgent } : {})), (record.lastActiveAt !== undefined ? { lastActiveAt: record.lastActiveAt } : {}));
@@ -34,6 +35,26 @@ class SessionAuth {
         }
         if (typeof options.isSessionAllowed !== "function")
             throw new Error("SessionAuth requires isSessionAllowed.");
+    }
+    /** Process-local post-commit events. Subscribe once per server and remove on shutdown. */
+    static onRevoke(listener) {
+        this.revocationListeners.add(listener);
+        return () => { this.revocationListeners.delete(listener); };
+    }
+    revoked(identity) {
+        return __awaiter(this, void 0, void 0, function* () {
+            if (!SessionAuth.revocationListeners.size)
+                return;
+            const event = Object.freeze(Object.assign(Object.assign({}, this.scope), identity));
+            yield Promise.all(Array.from(SessionAuth.revocationListeners, (listener) => __awaiter(this, void 0, void 0, function* () {
+                try {
+                    yield listener(event);
+                }
+                catch (error) {
+                    yield ErrorHandler_1.ErrorHandler.report(error, { scope: "process", source: "auth.onRevoke" });
+                }
+            })));
+        });
     }
     ids() {
         return this.options.idAdapter || DBConnection_1.DBConnection.getIdAdapter(this.options.connection);
@@ -230,7 +251,9 @@ class SessionAuth {
             const next = yield rows.findOneAndUpdate(Object.assign(Object.assign(Object.assign({ _id: this.sessionId(id) }, this.scope), { refreshHash: hash }), this.liveFilter()), { $set: Object.assign(Object.assign({}, (credentialState ? { credentialState } : {})), { accessHash: (0, AuthSecurity_1.hashAuthToken)(access), refreshHash: (0, AuthSecurity_1.hashAuthToken)(refresh), accessExpiresAt: Math.min(Date.now() + this.accessSeconds * 1000, row.expiresAt, row.createdAt + this.sessionSeconds * 1000), lastActiveAt: Date.now(), usedRefreshHashes: [...row.usedRefreshHashes, hash] }) }, { returnDocument: "after" });
             if (!next) {
                 // Also detect simultaneous replay that lost the compare-and-swap.
-                yield rows.updateOne(Object.assign(Object.assign({ _id: this.sessionId(id) }, this.scope), { usedRefreshHashes: hash, revokedAt: null }), { $set: { revokedAt: Date.now() } });
+                const result = yield rows.updateOne(Object.assign(Object.assign({ _id: row._id }, this.scope), { usedRefreshHashes: hash, revokedAt: null }), { $set: { revokedAt: Date.now() } });
+                if (result.matchedCount)
+                    yield this.revoked({ sessionId: String(row._id) });
                 return null;
             }
             return this.pair(next, access, refresh);
@@ -285,13 +308,21 @@ class SessionAuth {
     revoke(sessionId) {
         return __awaiter(this, void 0, void 0, function* () {
             (0, AuthSecurity_1.authText)(sessionId, "session ID");
-            yield (yield this.rows()).updateOne(Object.assign(Object.assign({ _id: this.sessionId(sessionId) }, this.scope), { revokedAt: null }), { $set: { revokedAt: Date.now() } });
+            const id = this.sessionId(sessionId);
+            if (id === null)
+                return;
+            const result = yield (yield this.rows()).updateOne(Object.assign(Object.assign({ _id: id }, this.scope), { revokedAt: null }), { $set: { revokedAt: Date.now() } });
+            if (result.matchedCount)
+                yield this.revoked({ sessionId: String(id) });
         });
     }
     revokeAll(subject) {
         return __awaiter(this, void 0, void 0, function* () {
             (0, AuthSecurity_1.authText)(subject, "subject");
-            yield (yield this.rows()).updateMany(Object.assign(Object.assign({ _subject: this.ids().create(subject) }, this.scope), { revokedAt: null }), { $set: { revokedAt: Date.now() } });
+            const id = this.ids().create(subject);
+            const result = yield (yield this.rows()).updateMany(Object.assign(Object.assign({ _subject: id }, this.scope), { revokedAt: null }), { $set: { revokedAt: Date.now() } });
+            if (result.matchedCount)
+                yield this.revoked({ subject: String(id) });
         });
     }
     list(subject) {
@@ -316,3 +347,4 @@ class SessionAuth {
     }
 }
 exports.SessionAuth = SessionAuth;
+SessionAuth.revocationListeners = new Set();

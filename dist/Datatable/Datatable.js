@@ -311,42 +311,31 @@ class Datatable {
         });
     }
     getAggregation(req) {
+        var _a, _b;
         return __awaiter(this, void 0, void 0, function* () {
             const prefix = [];
+            const suffix = [];
             if (this.defaultUnwind && this.defaultUnwind.trim() !== "") {
                 prefix.push({ $unwind: this.defaultUnwind });
             }
             const aggr = typeof this.aggregation === "function" ? yield this.aggregation(req, yield this.getColumnContext(req)) : this.aggregation;
-            if (this.autoApplyFilter && req.body.filter && typeof req.body.filter === "object") {
-                const filterMatch = yield this.getFilterMatch(req, req.body.filter);
-                if (this.autoApplyFilter === "begin") {
-                    return filterMatch && Object.keys(filterMatch).length > 0
-                        ? [...prefix, { $match: Object.assign({}, filterMatch) }, ...aggr]
-                        : [...prefix, ...aggr];
-                }
-                else if (this.autoApplyFilter === "end") {
-                    return filterMatch && Object.keys(filterMatch).length > 0
-                        ? [...prefix, ...aggr, { $match: Object.assign({}, filterMatch) }]
-                        : [...prefix, ...aggr];
-                }
+            const conditions = [
+                [this.autoApplyFilter, (_a = req.body) === null || _a === void 0 ? void 0 : _a.filter],
+                [this.autoApplySearch, (_b = req.body) === null || _b === void 0 ? void 0 : _b.search],
+            ];
+            for (const [position, entries] of conditions) {
+                if ((position !== "begin" && position !== "end") || !entries || typeof entries !== "object")
+                    continue;
+                const match = yield this.getFilterMatch(req, entries);
+                if (!match || Object.keys(match).length === 0)
+                    continue;
+                // Separate matches keep both constraints when filter and search target the same field.
+                const stages = position === "begin" ? prefix : suffix;
+                stages.push({ $match: Object.assign({}, match) });
             }
-            else if (this.autoApplySearch && req.body.search && typeof req.body.search === "object") {
-                const filterMatch = yield this.getFilterMatch(req, req.body.search);
-                if (this.autoApplySearch === "begin") {
-                    return filterMatch && Object.keys(filterMatch).length > 0
-                        ? [...prefix, { $match: Object.assign({}, filterMatch) }, ...aggr]
-                        : [...prefix, ...aggr];
-                }
-                else if (this.autoApplySearch === "end") {
-                    return filterMatch && Object.keys(filterMatch).length > 0
-                        ? [...prefix, ...aggr, { $match: Object.assign({}, filterMatch) }]
-                        : [...prefix, ...aggr];
-                }
-            }
-            if (prefix && prefix.length > 0) {
-                return [...prefix, ...aggr];
-            }
-            return aggr;
+            if (!prefix.length && !suffix.length)
+                return aggr !== null && aggr !== void 0 ? aggr : [];
+            return [...prefix, ...(aggr !== null && aggr !== void 0 ? aggr : []), ...suffix];
         });
     }
     getSubAggregation(req) {

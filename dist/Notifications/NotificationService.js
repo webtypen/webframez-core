@@ -25,6 +25,7 @@ const Notification_1 = require("./Notification");
 const Config_1 = require("../Config");
 const DBConnection_1 = require("../Database/DBConnection");
 const QueueJobsRegisty_1 = require("../Queue/QueueJobsRegisty");
+const ErrorHandler_1 = require("../ErrorHandling/ErrorHandler");
 class NotificationPayloadValidationError extends Error {
     constructor(message) {
         super(message);
@@ -41,11 +42,41 @@ class NotificationTargetValidationError extends Error {
 exports.NotificationTargetValidationError = NotificationTargetValidationError;
 class NotificationServiceFacade {
     constructor() {
+        this.changeListeners = new Set();
         this.registry = {};
         this.notificationsConfig = {};
         this.targetRegistry = {
             user: { collection: "users" },
         };
+    }
+    /** Register in web and worker processes. A committed write is not rolled back if an observer fails. */
+    onChange(listener) {
+        this.changeListeners.add(listener);
+        return () => { this.changeListeners.delete(listener); };
+    }
+    changed(kind, notification, context) {
+        var _a, _b, _c;
+        return __awaiter(this, void 0, void 0, function* () {
+            if (!this.changeListeners.size)
+                return;
+            const target = (_a = context === null || context === void 0 ? void 0 : context.target) !== null && _a !== void 0 ? _a : notification === null || notification === void 0 ? void 0 : notification.target;
+            const target_id = (_b = context === null || context === void 0 ? void 0 : context.target_id) !== null && _b !== void 0 ? _b : notification === null || notification === void 0 ? void 0 : notification.target_id;
+            if (!target || target_id == null)
+                return;
+            const change = {
+                kind, target, target_id, notification,
+                request: context === null || context === void 0 ? void 0 : context.request,
+                targetModel: (_c = context === null || context === void 0 ? void 0 : context.targetModel) !== null && _c !== void 0 ? _c : notification === null || notification === void 0 ? void 0 : notification.targetModel,
+            };
+            yield Promise.all(Array.from(this.changeListeners, (listener) => __awaiter(this, void 0, void 0, function* () {
+                try {
+                    yield listener(change);
+                }
+                catch (error) {
+                    yield ErrorHandler_1.ErrorHandler.report(error, { scope: "process", source: "notifications.onChange" });
+                }
+            })));
+        });
     }
     /** @deprecated Use registry instead. */
     get registy() {
@@ -163,7 +194,7 @@ class NotificationServiceFacade {
         return available;
     }
     getTargetDefinition(target) {
-        return this.targetRegistry[target] || null;
+        return Object.prototype.hasOwnProperty.call(this.targetRegistry, target) ? this.targetRegistry[target] : null;
     }
     normalizeTargetId(targetId) {
         const normalized = this.normalizeObjectId(targetId);
@@ -186,21 +217,22 @@ class NotificationServiceFacade {
         return Object.assign(Object.assign({}, context), { target, target_id: this.normalizeTargetId(context.target_id) });
     }
     resolveTarget(context) {
-        var _a;
+        var _a, _b, _c, _d;
         return __awaiter(this, void 0, void 0, function* () {
             const normalized = this.normalizeTargetContext(context);
             if (normalized.targetModel) {
                 return this.sameId(this.getModelId(normalized.targetModel), normalized.target_id) ? normalized : null;
             }
             const definition = this.getTargetDefinition(normalized.target);
+            const requestUser = (_b = (_a = normalized.request) === null || _a === void 0 ? void 0 : _a.user) !== null && _b !== void 0 ? _b : (_d = (_c = normalized.request) === null || _c === void 0 ? void 0 : _c.auth) === null || _d === void 0 ? void 0 : _d.user;
             let targetModel = null;
             if (definition.resolve) {
                 targetModel = yield definition.resolve(normalized);
             }
             else if (normalized.target === "user" &&
-                ((_a = normalized.request) === null || _a === void 0 ? void 0 : _a.user) &&
-                this.sameId(this.getModelId(normalized.request.user), normalized.target_id)) {
-                targetModel = normalized.request.user;
+                requestUser &&
+                this.sameId(this.getModelId(requestUser), normalized.target_id)) {
+                targetModel = requestUser;
             }
             else if (definition.collection) {
                 const connection = yield DBConnection_1.DBConnection.getConnection();
@@ -213,6 +245,7 @@ class NotificationServiceFacade {
         });
     }
     authorizeTarget(context) {
+        var _a, _b;
         return __awaiter(this, void 0, void 0, function* () {
             const resolved = yield this.resolveTarget(context);
             if (!resolved)
@@ -223,7 +256,7 @@ class NotificationServiceFacade {
             }
             if (!resolved.request)
                 return resolved;
-            const requestUserId = this.getModelId(resolved.request.user);
+            const requestUserId = this.getModelId((_a = resolved.request.user) !== null && _a !== void 0 ? _a : (_b = resolved.request.auth) === null || _b === void 0 ? void 0 : _b.user);
             return this.sameId(requestUserId, resolved.target_id) ? resolved : null;
         });
     }
@@ -581,6 +614,7 @@ class NotificationServiceFacade {
                 yield notType.beforeSave(notification);
             }
             yield notification.save();
+            yield this.changed("created", notification, targetContext);
             if (notType.queueJobAutomation) {
                 try {
                     const shouldCreateJob = notType.queueJobAutomation.check
@@ -653,10 +687,18 @@ class NotificationServiceFacade {
                     updated_at: completedAt,
                 },
             });
+            if (result.matchedCount && this.changeListeners.size) {
+                try {
+                    yield this.changed("status", yield this.getNotification(notificationId));
+                }
+                catch (error) {
+                    yield ErrorHandler_1.ErrorHandler.report(error, { scope: "job", source: "notifications.queueFailure" });
+                }
+            }
             return result.matchedCount > 0;
         });
     }
-    markAsRead(notificationRef) {
+    markAsRead(notificationRef, context) {
         return __awaiter(this, void 0, void 0, function* () {
             const notification = yield this.getNotification(notificationRef);
             if (notification.read_status === "read" && notification.view_status === "viewed") {
@@ -675,6 +717,7 @@ class NotificationServiceFacade {
                 view_status: notification.view_status,
                 updated_at: notification.updated_at,
             });
+            yield this.changed("read", notification, context);
             return notification;
         });
     }
@@ -692,6 +735,7 @@ class NotificationServiceFacade {
                 view_status: notification.view_status,
                 updated_at: notification.updated_at,
             });
+            yield this.changed("viewed", notification);
             return notification;
         });
     }
@@ -699,9 +743,11 @@ class NotificationServiceFacade {
         return __awaiter(this, void 0, void 0, function* () {
             const connection = yield DBConnection_1.DBConnection.getConnection();
             const now = new Date();
-            yield DBConnection_1.DBConnection.documentStore(connection)
+            const match = yield this.getLoadMatch(context);
+            const unread = { $or: [{ read_status: "unread" }, { view_status: "unviewed" }] };
+            const result = yield DBConnection_1.DBConnection.documentStore(connection)
                 .collection(new Notification_1.Notification().__table)
-                .updateMany(Object.assign(Object.assign({}, (yield this.getLoadMatch(context))), { $or: [{ read_status: "unread" }, { view_status: "unviewed" }] }), [
+                .updateMany(match.$or ? { $and: [match, unread] } : Object.assign(Object.assign({}, match), unread), [
                 {
                     $set: {
                         read_at: { $ifNull: ["$read_at", now] },
@@ -711,12 +757,14 @@ class NotificationServiceFacade {
                     },
                 },
             ]);
+            if ((result === null || result === void 0 ? void 0 : result.matchedCount) !== 0)
+                yield this.changed("read_all", undefined, context);
         });
     }
     markAllAsViewed(context) {
         return __awaiter(this, void 0, void 0, function* () {
             const connection = yield DBConnection_1.DBConnection.getConnection();
-            yield DBConnection_1.DBConnection.documentStore(connection)
+            const result = yield DBConnection_1.DBConnection.documentStore(connection)
                 .collection(new Notification_1.Notification().__table)
                 .updateMany(Object.assign(Object.assign({}, (yield this.getLoadMatch(context))), { view_status: "unviewed" }), {
                 $set: {
@@ -724,6 +772,8 @@ class NotificationServiceFacade {
                     view_status: "viewed",
                 },
             });
+            if ((result === null || result === void 0 ? void 0 : result.matchedCount) !== 0)
+                yield this.changed("viewed_all", undefined, context);
         });
     }
     getNotificationForTarget(notificationRef, context) {
@@ -790,6 +840,7 @@ class NotificationServiceFacade {
                 notification.viewed_at = updateData.viewed_at;
             }
             yield notification.save();
+            yield this.changed("updated", notification);
             return notification;
         });
     }
@@ -810,6 +861,7 @@ class NotificationServiceFacade {
                 notification.show_at = new Date();
             }
             yield notification.save();
+            yield this.changed("status", notification);
             return notification;
         });
     }

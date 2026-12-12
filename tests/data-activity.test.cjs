@@ -782,3 +782,181 @@ test('model AI guidance is bounded server metadata and never persisted with busi
     assert.equal(modelAiContext(Explicit).recordContext, true);
     assert.equal(modelAiContext({ __ai: { recordContext: 'true' } }).recordContext, false);
 });
+
+test('single conditional writes use only proven IDs, never bulk filters or unsuccessful operations', async t => {
+    const { Post, events, db } = fixture(t);
+    const record = new Post();
+    const update = (filter, result, method = 'updateOneWhere') => DataActivity.operation({ model: record, action: 'save' },
+        method, filter, { $set: { title: 'value' } }, async () => result);
+    const success = { acknowledged: true, matchedCount: 1, modifiedCount: 1 };
+    const id = { _bsontype: 'ObjectId', toHexString: () => '0123456789abcdef01234567', toString() { return this.toHexString(); } };
+    assert.equal(await update({ _id: id, active: true }, success), success);
+    await update({ _id: { $eq: 'single' } }, { deletedCount: 1 }, 'deleteOneWhere');
+    await update({ _id: 0 }, success);
+    await update({ _id: 'same' }, { ...success, modifiedCount: 0 });
+    await update({ _id: 'false' }, { ...success, acknowledged: false });
+    await update({ _id: { $in: ['single'] } }, success);
+    await update({ _id: 'many' }, success, 'updateManyWhere');
+    await update({ _id: 'other' }, { upsertedId: 'new', upsertedCount: 1 });
+    record.__primaryKey = 'key';
+    await update({ key: 'custom' }, success);
+    assert.deepEqual(events().map(row => row.recordId), [String(id), 'single', '0', undefined, undefined, undefined, undefined, 'new', 'custom']);
+    assert.equal(db().reads.size, 0);
+});
+
+test('overlapping requests for one record omit uncertain changes, names and stale baselines', async t => {
+    const { Post, db, events } = fixture(t);
+    const table = db().table('posts');
+    table.push({ _id: 'one', title: 'old' }, { _id: 'two', title: 'old' });
+    let signal, resume;
+    const committed = new Promise(resolve => { signal = resolve; });
+    const pause = new Promise(resolve => { resume = resolve; });
+    const write = (id, value, wait = false) => DataActivity.withContext({ user: { id: value } }, () =>
+        DataActivity.track({ model: Post, action: 'save', id: () => id }, async () => {
+            await db().collection('posts').updateOne({ _id: id }, { $set: { title: value } });
+            if (wait) { signal(); await pause; }
+        }));
+    const first = write('one', 'A', true);
+    await committed;
+    await write('one', 'B');
+    await write('two', 'C');
+    resume();
+    await first;
+    for (const event of events().filter(row => row.recordId === 'one')) {
+        assert.equal(event.truncation.reason, 'concurrentWrite');
+        assert.equal(event.changes, undefined);
+        assert.equal(event.recordName, undefined);
+        assert.equal(event.previousRecordName, undefined);
+    }
+    assert.deepEqual(events().map(event => event.user.id), ['B', 'C', 'A']);
+    assert.equal(events()[1].changes[0].after, 'C');
+    await write('one', 'D');
+    assert.equal(events()[3].changes[0].before, 'B');
+    assert.equal(events()[3].changes[0].after, 'D');
+});
+
+test('Model rejects a post-image changed by another writer even outside the activity scope', async t => {
+    const { Post, db, events } = fixture(t);
+    db().table('posts').push({ _id: 'one', title: 'old' });
+    const execute = DBConnection.execute;
+    t.mock.method(DBConnection, 'execute', async command => {
+        const status = await execute(command);
+        db().table('posts')[0].title = 'outside';
+        return status;
+    });
+    await Object.assign(new Post(), { _id: 'one' }).update({ title: 'first' });
+    assert.equal(events()[0].truncation.reason, 'concurrentWrite');
+    assert.equal(JSON.stringify(events()).includes('outside'), false);
+});
+
+test('DataBuilder compares raw snapshots for transformed forms using bounded adapter and correct key mode', async t => {
+    const { Post, db, events, config, errors } = fixture(t);
+    db().table('posts').push({ _id: 'one', title: 'first', groups: ['visible', 'hidden'] });
+    const reads = [];
+    config.readSnapshot = async input => {
+        reads.push(input);
+        return { exists: true, data: db().table('posts')[0] };
+    };
+    delete Post.__schema.fields.body;
+    Post.__schema.getAggregation = stages => [...stages, { $project: { title: 1, virtual: 1, groups: 1 } }];
+    Post.__schema.beforeSave = element => { delete element.virtual; delete element.groups; };
+    const builder = new DataBuilder().registerModelType('posts', Post);
+    const collection = db().collection('posts');
+    t.mock.method(db(), 'collection', name => name === 'posts' ? { ...collection,
+        aggregate: () => ({ toArray: async () => [{ _id: 'one', title: 'first', virtual: 'display only', groups: ['visible'] }] }),
+        findOne: async () => { throw Error('unbounded snapshot attempted'); },
+    } : { insertOne: async row => events().push(row) });
+    await builder.save(db(), { body: { __builder_type: 'posts', __builder_id: 'one', data: { title: 'updated' } } });
+    assert.deepEqual(errors, []);
+    assert.deepEqual(reads.map(read => [read.id, read.primaryKeyPlain, read.maxBytes]), [['one', true, 262144], ['one', true, 262144]]);
+    assert.deepEqual(events()[0].changes.map(change => change.path), [['title']]);
+    assert.equal(events()[0].changes[0].before, 'first');
+    assert.equal(events()[0].changes[0].after, 'updated');
+});
+
+test('one text search budget spans all fields and excess payload stops diffing early', async t => {
+    const { Post, db, events } = fixture(t);
+    const fields = word => Object.fromEntries(Array.from({ length: 80 }, (_, i) => ['field' + i, word.repeat(184)]));
+    db().table('posts').push({ _id: 'one', ...fields('alpha-') });
+    const row = Object.assign(new Post(), { _id: 'one' });
+    await row.update(fields('bravo+'));
+    assert.equal(events()[0].truncation.reason, 'eventLimit');
+    assert.equal(events()[0].changes, undefined);
+    await row.update({ field0: 'alpha-'.repeat(184), field1: '😀'.repeat(550) });
+    assert.equal(events()[1].changes.length, 2);
+    for (const change of events()[1].changes) {
+        const result = applyDataActivityTextPatch('bravo+'.repeat(184), change.patch);
+        assert.equal(result, db().table('posts')[0][change.path[0]]);
+        assert.equal(applyDataActivityTextPatch(result, change.patch, true), 'bravo+'.repeat(184));
+    }
+});
+
+test('revision checks preserve confirmed changes while stale post-images are omitted', async t => {
+    const { Post, db, events } = fixture(t);
+    const record = { _id: 'p', title: 'old', __builder: { revision: 'r1' } };
+    db().table('posts').push(record);
+    const write = async (revision, persisted) => DataActivity.track({
+        model: Post, action: 'save', id: () => 'p', revision,
+    }, async () => { record.title = persisted; record.__builder.revision = persisted; });
+    await write('r2', 'r2');
+    assert.equal(events()[0].changes[0].after, 'r2');
+    await write('r3', 'r4');
+    assert.equal(events()[1].truncation.reason, 'concurrentWrite');
+    assert.equal(events()[1].recordName, undefined);
+});
+
+test('metrics count only committed events, truncations and capture failures', async t => {
+    const { Post, config, db } = fixture(t);
+    config.maxChanges = 1;
+    const before = DataActivity.statistics();
+    const row = await Object.assign(new Post(), { title: 'test' }).save();
+    await row.update({ a: true, b: true });
+    config.resolveContext = () => { throw Error('private'); };
+    await row.update({ title: 'still saved' });
+    const after = DataActivity.statistics();
+    assert.equal(after.written - before.written, 2);
+    assert.equal(after.changesLimit - before.changesLimit, 1);
+    assert.equal(after.failed - before.failed, 1);
+    assert.equal(db().table('posts')[0].title, 'still saved');
+    after.failed = 0;
+    assert.equal(DataActivity.statistics().failed, before.failed + 1);
+});
+
+test('read-only archive planning limits scans before the date filter, advances past empty pages and rejects invalid input', async t => {
+    const until = new Date('2025-01-01T00:00:00Z');
+    const id = '0'.repeat(23) + '1';
+    const calls = [];
+    t.mock.method(DataActivityEntry, 'objectId', async value => value);
+    t.mock.method(DataActivityEntry, 'aggregate', async (stages, options) => {
+        calls.push(stages);
+        assert.equal(options.allowDiskUse, false);
+        assert.ok(options.maxTimeMS <= 5000);
+        const row = { _id: { _bsontype: 'ObjectId', toString: () => id }, eligible: false, bytes: 42 };
+        return calls.length === 1 ? [row, row] : [{ ...row, eligible: true }];
+    });
+    for (const options of [{ limit: 5001 }, { limit: 0 }, { afterId: 'invalid' }]) await assert.rejects(DataActivityEntry.archivePlan(until, options));
+    await assert.rejects(DataActivityEntry.archivePlan(new Date(NaN)));
+    assert.equal(calls.length, 0);
+    const first = await DataActivityEntry.archivePlan(until, { limit: 1 });
+    assert.deepEqual(first, { examined: 1, eligible: 0, bytes: 0, nextId: id });
+    assert.deepEqual(await DataActivityEntry.archivePlan(until, { afterId: first.nextId }), { examined: 1, eligible: 1, bytes: 42, nextId: null });
+    assert.deepEqual(calls[0].slice(0, 2), [{ $sort: { _id: 1 } }, { $limit: 2 }]);
+    assert.deepEqual(calls[1][0], { $match: { _id: { $gt: id } } });
+    assert.ok(!/\$(out|merge|lookup)/.test(JSON.stringify(calls)));
+});
+
+test('tenant filtering without a projection reuses the form baseline', async t => {
+    const { Post, db, events, config, errors } = fixture(t);
+    db().table('posts').push({ _id: 'p', tenant: 'demo', title: 'old', body: 'text' });
+    Post.__schema.getAggregation = stages => [...stages, { $match: { tenant: 'demo' } }, { $limit: 1 }];
+    const reads = [];
+    config.readSnapshot = async input => {
+        reads.push(input.id);
+        return { exists: true, data: db().table('posts')[0] };
+    };
+    const builder = new DataBuilder().registerModelType('posts', Post);
+    await builder.save(db(), { body: { __builder_type: 'posts', __builder_id: 'p', data: { title: 'new', body: 'text' } } });
+    assert.deepEqual(errors, []);
+    assert.deepEqual(reads, ['p']);
+    assert.deepEqual(events()[0].changes, [{ path: ['title'], kind: 'replace', before: 'old', after: 'new' }]);
+});

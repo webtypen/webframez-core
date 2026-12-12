@@ -4,6 +4,7 @@ import { Notification } from "./Notification";
 import { Config } from "../Config";
 import { DBConnection } from "../Database/DBConnection";
 import { QueueJobsRegisty } from "../Queue/QueueJobsRegisty";
+import { ErrorHandler } from "../ErrorHandling/ErrorHandler";
 
 export type NotificationModes = "fixed" | "changing";
 export type NotificationReadStatus = "unread" | "read";
@@ -21,6 +22,15 @@ export type NotificationTargetContext = {
     targetModel?: any;
     request?: Request;
 };
+
+/** Server-only invalidation context. Never forward a request, model or raw notification to clients. */
+export type NotificationChange = NotificationTargetContext & {
+    kind: "created" | "updated" | "status" | "read" | "viewed" | "read_all" | "viewed_all";
+    notification?: Notification;
+};
+
+type NotificationChangeListener = (change: NotificationChange) => void | Promise<void>;
+
 export type NotificationTargetDefinition = {
     collection?: string;
     preferencesField?: string;
@@ -126,11 +136,37 @@ export class NotificationTargetValidationError extends Error {
 }
 
 class NotificationServiceFacade {
+    private readonly changeListeners = new Set<NotificationChangeListener>();
     registry: { [key: string]: NotificationDefinition } = {};
     notificationsConfig: any = {};
     targetRegistry: Record<string, NotificationTargetDefinition> = {
         user: { collection: "users" },
     };
+
+    /** Register in web and worker processes. A committed write is not rolled back if an observer fails. */
+    onChange(listener: NotificationChangeListener): () => void {
+        this.changeListeners.add(listener);
+        return () => { this.changeListeners.delete(listener); };
+    }
+
+    private async changed(kind: NotificationChange["kind"], notification?: Notification, context?: NotificationTargetContext) {
+        if (!this.changeListeners.size) return;
+        const target = context?.target ?? notification?.target;
+        const target_id = context?.target_id ?? notification?.target_id;
+        if (!target || target_id == null) return;
+        const change: NotificationChange = {
+            kind, target, target_id, notification,
+            request: context?.request,
+            targetModel: context?.targetModel ?? notification?.targetModel,
+        };
+        await Promise.all(Array.from(this.changeListeners, async listener => {
+            try {
+                await listener(change);
+            } catch (error) {
+                await ErrorHandler.report(error, { scope: "process", source: "notifications.onChange" });
+            }
+        }));
+    }
 
     /** @deprecated Use registry instead. */
     get registy() {
@@ -261,7 +297,7 @@ class NotificationServiceFacade {
     }
 
     private getTargetDefinition(target: string) {
-        return this.targetRegistry[target] || null;
+        return Object.prototype.hasOwnProperty.call(this.targetRegistry, target) ? this.targetRegistry[target] : null;
     }
 
     private normalizeTargetId(targetId: DatabaseId) {
@@ -292,15 +328,16 @@ class NotificationServiceFacade {
             return this.sameId(this.getModelId(normalized.targetModel), normalized.target_id) ? normalized : null;
         }
         const definition = this.getTargetDefinition(normalized.target)!;
+        const requestUser = normalized.request?.user ?? normalized.request?.auth?.user;
         let targetModel: any = null;
         if (definition.resolve) {
             targetModel = await definition.resolve(normalized);
         } else if (
             normalized.target === "user" &&
-            normalized.request?.user &&
-            this.sameId(this.getModelId(normalized.request.user), normalized.target_id)
+            requestUser &&
+            this.sameId(this.getModelId(requestUser), normalized.target_id)
         ) {
-            targetModel = normalized.request.user;
+            targetModel = requestUser;
         } else if (definition.collection) {
             const connection = await DBConnection.getConnection();
             targetModel = await DBConnection.documentStore(connection)
@@ -319,7 +356,7 @@ class NotificationServiceFacade {
             return (await definition.authorize(resolved)) ? resolved : null;
         }
         if (!resolved.request) return resolved;
-        const requestUserId = this.getModelId(resolved.request.user);
+        const requestUserId = this.getModelId(resolved.request.user ?? resolved.request.auth?.user);
         return this.sameId(requestUserId, resolved.target_id) ? resolved : null;
     }
 
@@ -732,6 +769,7 @@ class NotificationServiceFacade {
         }
 
         await notification.save();
+        await this.changed("created", notification, targetContext);
 
         if (notType.queueJobAutomation) {
             try {
@@ -821,10 +859,17 @@ class NotificationServiceFacade {
                     },
                 },
             );
+        if (result.matchedCount && this.changeListeners.size) {
+            try {
+                await this.changed("status", await this.getNotification(notificationId));
+            } catch (error) {
+                await ErrorHandler.report(error, { scope: "job", source: "notifications.queueFailure" });
+            }
+        }
         return result.matchedCount > 0;
     }
 
-    async markAsRead(notificationRef: Notification | DatabaseId | null): Promise<Notification> {
+    async markAsRead(notificationRef: Notification | DatabaseId | null, context?: NotificationTargetContext): Promise<Notification> {
         const notification = await this.getNotification(notificationRef);
         if (notification.read_status === "read" && notification.view_status === "viewed") {
             return notification;
@@ -843,6 +888,7 @@ class NotificationServiceFacade {
             view_status: notification.view_status,
             updated_at: notification.updated_at,
         });
+        await this.changed("read", notification, context);
         return notification;
     }
 
@@ -860,19 +906,19 @@ class NotificationServiceFacade {
             view_status: notification.view_status,
             updated_at: notification.updated_at,
         });
+        await this.changed("viewed", notification);
         return notification;
     }
 
     async markAllAsRead(context: NotificationTargetContext): Promise<void> {
         const connection = await DBConnection.getConnection();
         const now = new Date();
-        await DBConnection.documentStore(connection)
+        const match = await this.getLoadMatch(context);
+        const unread = { $or: [{ read_status: "unread" }, { view_status: "unviewed" }] };
+        const result = await DBConnection.documentStore(connection)
             .collection(new Notification().__table)
             .updateMany(
-                {
-                    ...(await this.getLoadMatch(context)),
-                    $or: [{ read_status: "unread" }, { view_status: "unviewed" }],
-                },
+                match.$or ? { $and: [match, unread] } : { ...match, ...unread },
                 [
                     {
                         $set: {
@@ -884,11 +930,12 @@ class NotificationServiceFacade {
                     },
                 ],
             );
+        if (result?.matchedCount !== 0) await this.changed("read_all", undefined, context);
     }
 
     async markAllAsViewed(context: NotificationTargetContext): Promise<void> {
         const connection = await DBConnection.getConnection();
-        await DBConnection.documentStore(connection)
+        const result = await DBConnection.documentStore(connection)
             .collection(new Notification().__table)
             .updateMany(
                 {
@@ -902,6 +949,7 @@ class NotificationServiceFacade {
                     },
                 },
             );
+        if (result?.matchedCount !== 0) await this.changed("viewed_all", undefined, context);
     }
 
     async getNotificationForTarget(
@@ -991,6 +1039,7 @@ class NotificationServiceFacade {
         }
 
         await notification.save();
+        await this.changed("updated", notification);
         return notification;
     }
 
@@ -1014,6 +1063,7 @@ class NotificationServiceFacade {
             notification.show_at = new Date();
         }
         await notification.save();
+        await this.changed("status", notification);
         return notification;
     }
 

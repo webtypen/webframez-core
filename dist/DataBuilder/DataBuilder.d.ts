@@ -2,16 +2,21 @@ import type { DocumentDatabase } from "../Database/DatabaseAdapter";
 import { Request } from "../Router/Request";
 import { DataBuilderFieldType, DataBuilderFieldTypeInstance } from "./DataBuilderFieldType";
 import { DataBuilderValidationType } from "./DataBuilderValidationType";
+import { DataBuilderCollaboration } from "./DataBuilderCollaboration";
 import type { DataBuilderType, DataBuilderFields, DataBuilderErrors } from "./DataBuilderTypes";
 export * from "./DataBuilderTypes";
 export { DataBuilderFieldType } from "./DataBuilderFieldType";
 export declare class DataBuilder {
     private readonly connection?;
+    private readonly revisionMode;
     private readonly forms;
     private readonly fields;
-    constructor(connection?: string | undefined);
+    constructor(connection?: string | undefined, revisionMode?: boolean | "if-supported");
     private objectId;
+    private guarded;
     private resolveType;
+    /** Verify record access before returning shared, writable bindings to a server transport. */
+    collaboration(req: Request): Promise<DataBuilderCollaboration>;
     private activity;
     getType(key: string): DataBuilderType | null;
     registerType(type: DataBuilderType): this;
@@ -47,6 +52,14 @@ export declare class DataBuilder {
         status: string;
         data: any;
         errors?: undefined;
+    } | {
+        data: {
+            _id: any;
+            redirect: any;
+        };
+        revision?: `${string}-${string}-${string}-${string}-${string}` | undefined;
+        status: string;
+        errors?: undefined;
     }>;
     private saveScoped;
     delete(db: DocumentDatabase, req: Request): Promise<{
@@ -58,8 +71,9 @@ export declare class DataBuilder {
     }>;
     private deleteScoped;
     details(db: DocumentDatabase, req: Request): Promise<{
-        status: string;
         data: any;
+        revision?: string | undefined;
+        status: string;
     }>;
     detailsNewData(db: DocumentDatabase, req: Request): Promise<{
         status: string;

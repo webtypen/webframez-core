@@ -210,3 +210,66 @@ in the atomic filter, check the matched count, and assign insert IDs to `context
 `ModelPersistence.validate(context)` performs final validation without writing.
 Observers can reject in `prepare`; errors carrying `errors[path]` and status 422
 identify a field validation failure. Domain journals belong to the observer package.
+
+## Optional revisioned data entry
+
+Configure the same route options for the ordinary endpoint and the Suite
+transport. Include the relevant middleware and domain restrictions explicitly
+when invoking package dispatch outside an HTTP route group.
+
+```ts
+const forms: DataBuilderRouteOptions = {
+    models: { customers: Customer },
+    middleware: ["account", "project"],
+    revisioned: req => req.body?.__builder_type === "customers",
+};
+
+Route.databuilder("/api/forms", forms);
+```
+
+`dispatchDataBuilder(req, forms, { revisioned: true })` dispatches one of the
+existing six operations with a fresh builder, returning `{ statusCode, body }`.
+The server can require revisions per operation. An explicit false cannot turn
+off a revision requirement configured on the route. Keep the existing field
+types, validation, hooks and full-form save protocol.
+
+`resolveDataBuilderCollaboration(req, forms)` runs the configured middleware,
+resolves the selected form and checks record access through the normal
+aggregation. It returns `{ revisioned, revision, fields }` on the server.
+The fields are keyed by name with type and optional nested schema. Only
+share these bindings within a matching authorized project and record.
+The new-record revision is `"new"`. Allocate an independent draft ID for
+each creation unless the project has explicitly authorized a shared draft.
+
+Revisioned details return a top-level string `revision`. Send it back as
+`__builder_revision` on save and delete of an existing record. Save returns
+the next revision. The first guarded update on a legacy document matches an
+absent revision and assigns a new token atomically. No migration is needed.
+A missing or stale token yields HTTP 409 with `code: "revision_conflict"`.
+Reload on conflict before presenting a merge or retry. Schema version and
+draft sequence numbers are separate. Ensure all writers of a collaborative
+record participate in revision checking. Out-of-band database writes are
+outside this guarantee. Preserve `__builder.revision` in custom aggregations.
+
+The guarded path projects details and new-data to the selected form. Model
+hidden fields, passwords, secure fields, hidden bindings, sensitive fields and
+unmapped values are excluded. Read-only and disabled fields are displayed
+without accepting changes. Set `collaboration: false` on a field to keep its
+values local. Custom types require `collaboration: true` to share values.
+Lists with private child fields cannot be broadcast as whole values.
+Server-side schema and route policies still enforce access for every request.
+
+For mapped forms with custom persistence, provide `schema.revisionAdapter.save`
+and/or `schema.revisionAdapter.delete` to replace each custom handler on guarded
+writes. The third argument contains the atomic filter including observer
+conditions and the expected record revision. Save must store the supplied
+next revision as `__builder.revision`. A null filter means insert. Return
+`{ id }` for a successful save, true for a successful delete, and null or false
+respectively for a conflict. Never check the filter separately from the write.
+
+Unmapped forms and custom handlers without guarded counterparts return
+`{ revisioned: false, fields: {} }` from discovery. Keep these on their normal
+transport. Forcing a revisioned operation on them yields 422
+`revision_unsupported`. The dispatch option `revisioned: "if-supported"`
+can automatically apply guarded reads to compatible forms and use the normal
+read contract otherwise. Check discovery before allowing shared edits.

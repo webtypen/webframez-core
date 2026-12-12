@@ -2,13 +2,14 @@ import { AsyncLocalStorage } from "async_hooks";
 import { randomUUID } from "crypto";
 import cloneDeep from "lodash/cloneDeep";
 import get from "lodash/get";
+import isEqual from "lodash/isEqual";
 import { Config } from "../Config";
 import { DBConnection } from "../Database/DBConnection";
 import { ErrorHandler } from "../ErrorHandling/ErrorHandler";
 import { QueueExecutionContext } from "../Queue/QueueExecutionContext";
 import { dataActivityProvenance } from "./DataActivityProvenance";
 import type { Request } from "../Router/Request";
-import { dataActivityChanges } from "./DataActivityDiff";
+import { dataActivityChanges, DataActivityEventLimitError } from "./DataActivityDiff";
 import { DataActivityBudget, DataActivityLimitError, dataActivityLimits } from "./DataActivityLimits";
 import type { DataActivityConfig, DataActivityContext, DataActivityModelOptions, DataActivityRecord, DataActivitySetting, DataActivityWrite } from "./DataActivityTypes";
 
@@ -25,7 +26,7 @@ type Target = {
 
 type PendingEvent = { target: Target; event: DataActivityRecord };
 
-type WriteScope = { target: Target; parent?: WriteScope; pending: PendingEvent[]; closed?: boolean;
+type WriteScope = { target: Target; parent?: WriteScope; pending: PendingEvent[]; closed?: boolean; observed?: boolean; overlap?: boolean;
     snapshot?: { id: string; data: any; exists: boolean; limited: boolean; policy: string } };
 
 type ContextScope = DataActivityContext & { request?: Request; internal?: boolean };
@@ -40,7 +41,14 @@ function options(value?: DataActivitySetting): DataActivityModelOptions {
 export class DataActivity {
     private static context = new AsyncLocalStorage<ContextScope>();
     private static writes = new AsyncLocalStorage<WriteScope>();
+    private static active = new Map<string, Set<WriteScope>>();
+    private static counters = { written: 0, failed: 0, snapshotLimit: 0, changesLimit: 0, eventLimit: 0, concurrentWrite: 0 };
     private static instrumentedModels = new WeakSet<Function>();
+
+    /** Process-local monotonic metrics for an existing monitoring endpoint. Never contains IDs or field values. */
+    static statistics() {
+        return { ...this.counters };
+    }
 
     /** Opt driver Model subclasses with overriding write methods into passive capture. Register once at setup. */
     static instrumentModel(model: new (...args: any[]) => any) {
@@ -51,7 +59,9 @@ export class DataActivity {
             if (typeof descriptor?.value !== "function") continue;
             const original = descriptor.value;
             Object.defineProperty(model.prototype, method, { ...descriptor, value: function (this: any, ...args: any[]) {
-                return DataActivity.track({ model: this, action: method === "delete" ? "delete" : "save" }, () => original.apply(this, args));
+                return DataActivity.track({ model: this, action: method === "delete" ? "delete" : "save",
+                    values: () => method === "update" ? args[0] : method === "save" ? this.getModelData?.() : undefined,
+                }, () => original.apply(this, args));
             } });
         }
         for (const method of ["create", "createMany", "updateOneWhere", "updateManyWhere", "updateReturning", "findOneAndUpdate", "deleteOneWhere", "deleteManyWhere"]) {
@@ -108,7 +118,11 @@ export class DataActivity {
                     return { exists: data != null, data };
                 }
                 if (config.readSnapshot) return config.readSnapshot({ collection, connection, primaryKey, id,
-                    maxBytes: dataActivityLimits(resolved).maxSnapshotBytes });
+                    maxBytes: dataActivityLimits(resolved).maxSnapshotBytes, ...(input.primaryKeyPlain ? { primaryKeyPlain: true } : {}) });
+                if (input.fallbackLoad) {
+                    const data = await input.fallbackLoad(id);
+                    return { exists: data != null, data };
+                }
                 const store = await DBConnection.getDocumentStore(connection);
                 const adapter = DBConnection.getIdAdapter(connection);
                 const data = await store.collection(collection).findOne({ [primaryKey]: { $in: [id, String(id), adapter.normalize(id)] } });
@@ -219,6 +233,7 @@ export class DataActivity {
     }
 
     private static async report(target: Target | undefined, stage: string) {
+        this.counters.failed++;
         // Never forward raw driver errors: they can contain the document or credentials.
         await this.context.run({ ...this.context.getStore(), internal: true }, async () => {
             try {
@@ -273,6 +288,8 @@ export class DataActivity {
         await this.context.run({ ...this.context.getStore(), internal: true }, async () => {
             const store = await DBConnection.getDocumentStore(config.connection || target.connection);
             await store.collection(config.collection || "data_activities").insertOne(event);
+            this.counters.written++;
+            if (event.truncation) this.counters[event.truncation.reason]++;
         });
     }
 
@@ -282,6 +299,46 @@ export class DataActivity {
             try { await this.storeEvent(event.target, event.event); }
             catch { await this.report(event.target, "commit"); }
         }
+    }
+
+    /** Sibling requests may overlap. Nested handlers writing their own parent are one logical operation. */
+    private static watch(state: WriteScope, id: any) {
+        const { connection, collection, primaryKey } = state.target;
+        const key = JSON.stringify([connection, collection, primaryKey, String(id)]);
+        const active = this.active.get(key) || new Set<WriteScope>();
+        for (const other of active) {
+            let ancestor = state.parent;
+            while (ancestor && ancestor !== other) ancestor = ancestor.parent;
+            if (!ancestor && !other.observed) state.overlap = other.overlap = true;
+        }
+        active.add(state);
+        this.active.set(key, active);
+        return () => {
+            active.delete(state);
+            if (!active.size) this.active.delete(key);
+        };
+    }
+
+    /** Reject post-images containing edits outside this write, including writes from other processes. */
+    private static matchesWrite(values: Record<string, any>, after: any, builder: any, changes: NonNullable<DataActivityRecord["changes"]>,
+        exclusions: string[], maxBytes: number) {
+        const revision = values.__builder?.revision;
+        if (revision !== undefined && builder?.revision !== revision) return false;
+        if (values.__builder?.updated_at instanceof Date && !isEqual(values.__builder.updated_at, builder?.updated_at)) return false;
+        const verified = new Set<string>();
+        const budget = new DataActivityBudget(maxBytes);
+        for (const { path } of changes) {
+            let length = path.length;
+            while (length && !Object.prototype.hasOwnProperty.call(values, path.slice(0, length).join("."))) length--;
+            if (!length) return false;
+            const parts = path.slice(0, length).map(String), key = parts.join(".");
+            if (verified.has(key)) continue;
+            const value = values[key], persisted = get(after, parts);
+            if (value !== persisted && !(value === undefined && persisted === null)
+                && !isEqual(this.clean(value, exclusions, parts, new Set(), false, budget), persisted)) return false;
+            verified.add(key);
+        }
+        return true;
     }
 
     static async track<T>(input: DataActivityWrite, write: () => Promise<T>): Promise<T> {
@@ -302,6 +359,18 @@ export class DataActivity {
         scoped.operationId ||= randomUUID();
         if (input.request) scoped.requestId ||= randomUUID();
         const state: WriteScope = { target, parent: this.writes.getStore(), pending: [] };
+        let release: (() => void) | undefined;
+        try {
+            const id = target.enabled ? target.id() : undefined;
+            if (id != null) release = this.watch(state, id);
+        } catch { await this.report(target, "prepare"); return this.context.run(scoped, write); }
+        try { return await this.capture(input, write, state, scoped, parentSnapshot); }
+        finally { release?.(); }
+    }
+
+    private static async capture<T>(input: DataActivityWrite, write: () => Promise<T>, state: WriteScope,
+        scoped: ContextScope, parentSnapshot: WriteScope["snapshot"]): Promise<T> {
+        const target = state.target;
         const limits = dataActivityLimits(target.options), exclusions = target.options.excludeFields || [];
         const policy = JSON.stringify([exclusions, limits.maxSnapshotBytes]);
         // Consume once: subsequent siblings must observe the changes made by earlier writes.
@@ -335,7 +404,9 @@ export class DataActivity {
         catch (error) { state.closed = true; delete state.snapshot; await this.flush(state); throw error; }
         state.closed = true;
         delete state.snapshot;
-        const id = target.id() ?? (result as any)?.[target.primaryKey];
+        let id: any;
+        try { id = target.id() ?? (result as any)?.[target.primaryKey]; }
+        catch { await this.report(target, "commit"); await this.flush(state); return result; }
         if (!capture) {
             await this.flush(state, target.enabled ? undefined : id);
             return result;
@@ -344,7 +415,13 @@ export class DataActivity {
         if (capture) {
             try {
                 if (id == null) throw new Error("Missing activity record ID.");
+                const status = input.result?.();
+                if (status?.matchedCount === 0 || status?.modifiedCount === 0 || status?.deletedCount === 0) {
+                    await this.flush(state, id);
+                    return result;
+                }
                 const afterSnapshot = await target.load(id), after = afterSnapshot.data;
+                state.observed = true;
                 // Missing/no-op writes and unsuccessful custom delete handlers are not changes.
                 if (input.action === "save" && !afterSnapshot.exists) { await this.flush(state); return result; }
                 if (input.action === "delete" && (!beforeExists || afterSnapshot.exists)) { await this.flush(state, id); return result; }
@@ -355,17 +432,36 @@ export class DataActivity {
                 const oldData = before;
                 const action = !beforeExists ? "create" : !afterSnapshot.exists ? "delete" : "update";
                 let changes: DataActivityRecord["changes"], truncation: DataActivityRecord["truncation"];
-                if (limited) truncation = { reason: "snapshotLimit", omitted: ["changes", "recordName", "previousRecordName"] };
+                const uncertain = input.revision ? after?.__builder?.revision !== input.revision : state.overlap;
+                if (uncertain) truncation = { reason: "concurrentWrite", omitted: ["changes", "recordName", "previousRecordName"] };
+                else if (limited) truncation = { reason: "snapshotLimit", omitted: ["changes", "recordName", "previousRecordName"] };
                 else if (action === "update") {
-                    try { changes = dataActivityChanges(oldData, newData, Math.max(1, target.options.textDiffThreshold ?? 1024), limits.maxChanges, limits.maxTextDiffLength); }
+                    try { changes = dataActivityChanges(oldData, newData, Math.max(1, target.options.textDiffThreshold ?? 1024), limits.maxChanges, limits.maxTextDiffLength, limits.maxEventBytes); }
                     catch (error) {
                         if (!(error instanceof DataActivityLimitError)) throw error;
-                        truncation = { reason: "changesLimit", omitted: ["changes"] };
+                        truncation = error instanceof DataActivityEventLimitError
+                            ? { reason: "eventLimit", omitted: ["changes"] }
+                            : { reason: "changesLimit", omitted: ["changes"] };
                     }
                 }
                 if (changes && !changes.length) { await this.flush(state, id); return result; }
-                const recordName = limited ? undefined : this.recordName(action === "delete" ? oldData : newData, target.options.nameFields || []);
-                const oldName = limited ? undefined : this.recordName(oldData, target.options.nameFields || []);
+                if (changes && input.values) {
+                    const values = input.values();
+                    try {
+                        if (values && !this.matchesWrite(values, newData, after?.__builder, changes, exclusions, limits.maxSnapshotBytes)) {
+                            changes = undefined;
+                            truncation = { reason: "concurrentWrite", omitted: ["changes", "recordName", "previousRecordName"] };
+                        }
+                    } catch (error) {
+                        if (!(error instanceof DataActivityLimitError)) throw error;
+                        changes = undefined;
+                        limited = true;
+                        truncation = { reason: "snapshotLimit", omitted: ["changes", "recordName", "previousRecordName"] };
+                    }
+                }
+                const hideNames = limited || truncation?.reason === "concurrentWrite";
+                const recordName = hideNames ? undefined : this.recordName(action === "delete" ? oldData : newData, target.options.nameFields || []);
+                const oldName = hideNames ? undefined : this.recordName(oldData, target.options.nameFields || []);
                 await this.append(target, input, identity, { action, recordId: String(id), recordName,
                     ...(action === "update" && oldName !== recordName ? { previousRecordName: oldName } : {}),
                     ...(changes ? { changes } : {}), ...(truncation ? { truncation } : {}) });
@@ -384,10 +480,20 @@ export class DataActivity {
         try { target = this.target(input); }
         catch { await this.report(undefined, "configuration"); return write(); }
         if (!target.enabled) return write();
+        let filterId: string | undefined;
         let identity: DataActivityContext | undefined, cleanFilter: any, cleanUpdate: any, truncation: DataActivityRecord["truncation"];
         try {
             identity = await this.identity(input);
             const exclusions = target.options.excludeFields || [];
+            if (method === "updateOneWhere" || method === "deleteOneWhere") {
+                const value = Object.prototype.hasOwnProperty.call(filter ?? {}, target.primaryKey) ? filter[target.primaryKey] : undefined;
+                const key = value && typeof value === "object" && Object.keys(value).length === 1
+                    && Object.prototype.hasOwnProperty.call(value, "$eq") ? value.$eq : value;
+                if (typeof key === "string" && key.length || Number.isFinite(key)) filterId = String(key);
+                else if ((key?._bsontype === "ObjectId" || key?._bsontype === "ObjectID") && typeof key.toHexString === "function") {
+                    filterId = key.toHexString();
+                }
+            }
             const budget = new DataActivityBudget(dataActivityLimits(target.options).maxSnapshotBytes);
             cleanFilter = method.startsWith("query.") ? {
                 database: filter.database,
@@ -411,7 +517,12 @@ export class DataActivity {
                 else for (const key of ["acknowledged", "insertedCount", "matchedCount", "modifiedCount", "deletedCount", "upsertedCount"]) {
                     if (typeof result?.[key] === "number" || typeof result?.[key] === "boolean") summary[key] = result[key];
                 }
-                const id = method === "findOneAndUpdate" || method === "updateReturning" ? result?.[target.primaryKey] : result?.upsertedId ?? target.id();
+                let id = target.id();
+                if (method === "findOneAndUpdate" || method === "updateReturning") id = result?.[target.primaryKey];
+                else if (method === "updateOneWhere" || method === "deleteOneWhere") {
+                    const changed = method === "updateOneWhere" ? result?.modifiedCount === 1 : result?.deletedCount === 1;
+                    id = result?.acknowledged === false ? undefined : result?.upsertedId ?? (changed ? filterId : undefined);
+                }
                 await this.append(target, input, identity, { action: "operation", ...(id == null ? {} : { recordId: String(id) }),
                     operation: { method, filter: cleanFilter, ...(cleanUpdate === undefined ? {} : { update: cleanUpdate }), result: summary },
                     ...(truncation ? { truncation } : {}) });

@@ -124,16 +124,8 @@ export class Response {
                 (filename ? filename : "export.csv")
         );
 
-        let str = "";
-        if (content && typeof content === "string") {
-            str = content;
-        } else if (content && Array.isArray(content) && content.length > 0) {
-            for (let row of content) {
-                str +=
-                    (str.trim() !== "" ? (options && options.eol ? options.eol : "\n") : "") +
-                    row.join(options && options.seperator ? options.seperator : ";");
-            }
-        }
+        const separator = options?.seperator || ";";
+        const str = Array.isArray(content) ? content.map((row) => row.join(separator)).join(options?.eol || "\n") : content || "";
 
         return this.send((options && options.skipUtf8BOM ? "" : "\uFEFF") + str);
     }

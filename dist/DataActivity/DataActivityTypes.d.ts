@@ -101,6 +101,7 @@ export type DataActivityConfig = DataActivityModelOptions & {
         primaryKey: string;
         id: any;
         maxBytes: number;
+        primaryKeyPlain?: boolean;
     }) => Promise<{
         exists: boolean;
         data?: any;
@@ -145,7 +146,7 @@ export type DataActivityRecord = Omit<DataActivityContext, "fields"> & {
     previousRecordName?: string;
     changes?: DataActivityChange[];
     truncation?: {
-        reason: "snapshotLimit" | "changesLimit" | "eventLimit";
+        reason: "snapshotLimit" | "changesLimit" | "eventLimit" | "concurrentWrite";
         omitted: string[];
     };
     operation?: {
@@ -169,4 +170,17 @@ export type DataActivityWrite = {
     operationId?: string;
     before?: () => any | Promise<any>;
     load?: (id: any) => Promise<any>;
+    /** DataBuilder's fallback when no bounded database snapshot adapter is installed. */
+    fallbackLoad?: (id: any) => Promise<any>;
+    primaryKeyPlain?: boolean;
+    /** Values passed to a standard $set write. Never inferred for custom handlers. */
+    values?: () => Record<string, any> | undefined;
+    /** Server-generated revision of a successful conditional DataBuilder update. */
+    revision?: string;
+    /** Confirm non-matching writes without changing their result. */
+    result?: () => {
+        matchedCount?: number;
+        modifiedCount?: number;
+        deletedCount?: number;
+    } | undefined;
 };

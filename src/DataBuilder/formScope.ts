@@ -3,7 +3,7 @@ import { modelFormNode } from "./ModelForm";
 import type { DataBuilderFields, DataBuilderFormDefinition, DataBuilderErrors } from "./DataBuilderTypes";
 
 /** Standard layout slots accept v1 descriptors; custom slots accept explicit ModelForm nodes. */
-export function formSchema(schema: DataBuilderFields, definitions: DataBuilderFormDefinition[]): DataBuilderFields {
+export function formSchema(schema: DataBuilderFields, definitions: DataBuilderFormDefinition[], restrict = false): DataBuilderFields {
     const selected: DataBuilderFields = {};
 
     function bind(node: any) {
@@ -11,7 +11,12 @@ export function formSchema(schema: DataBuilderFields, definitions: DataBuilderFo
         if (!Object.prototype.hasOwnProperty.call(schema, node.field)) throw new Error("Unknown form field: " + node.field);
         const source = schema[node.field];
         const field = { ...source };
-        if (Array.isArray(node.fields) && source.schema) field.schema = formSchema(source.schema, node.fields);
+        if (Array.isArray(node.fields) && source.schema) field.schema = formSchema(source.schema, node.fields, restrict);
+        if (restrict) {
+            if (node.disabled || node.readOnly || selected[node.field]?.disabled) field.disabled = true;
+            if (node.hidden === true || selected[node.field]?.hidden === true) field.hidden = true;
+            if (node.hidden || node.collaboration === false || selected[node.field]?.collaboration === false) field.collaboration = false;
+        }
         if (selected[node.field]?.schema && field.schema) field.schema = { ...selected[node.field].schema, ...field.schema };
         selected[node.field] = field;
     }

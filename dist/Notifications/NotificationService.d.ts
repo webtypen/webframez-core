@@ -17,6 +17,12 @@ export type NotificationTargetContext = {
     targetModel?: any;
     request?: Request;
 };
+/** Server-only invalidation context. Never forward a request, model or raw notification to clients. */
+export type NotificationChange = NotificationTargetContext & {
+    kind: "created" | "updated" | "status" | "read" | "viewed" | "read_all" | "viewed_all";
+    notification?: Notification;
+};
+type NotificationChangeListener = (change: NotificationChange) => void | Promise<void>;
 export type NotificationTargetDefinition = {
     collection?: string;
     preferencesField?: string;
@@ -110,11 +116,15 @@ export declare class NotificationTargetValidationError extends Error {
     constructor(message: string);
 }
 declare class NotificationServiceFacade {
+    private readonly changeListeners;
     registry: {
         [key: string]: NotificationDefinition;
     };
     notificationsConfig: any;
     targetRegistry: Record<string, NotificationTargetDefinition>;
+    /** Register in web and worker processes. A committed write is not rolled back if an observer fails. */
+    onChange(listener: NotificationChangeListener): () => void;
+    private changed;
     /** @deprecated Use registry instead. */
     get registy(): {
         [key: string]: NotificationDefinition;
@@ -160,7 +170,7 @@ declare class NotificationServiceFacade {
     create(typeKey: string, payload: NotificationPayload, options: NotificationOptions): Promise<Notification | null>;
     getNotification(notificationRef: Notification | DatabaseId | null): Promise<Notification>;
     setQueueJobFailureStatus(notificationRef: DatabaseId | null, error?: string | null): Promise<boolean>;
-    markAsRead(notificationRef: Notification | DatabaseId | null): Promise<Notification>;
+    markAsRead(notificationRef: Notification | DatabaseId | null, context?: NotificationTargetContext): Promise<Notification>;
     markAsViewed(notificationRef: Notification | DatabaseId | null): Promise<Notification>;
     markAllAsRead(context: NotificationTargetContext): Promise<void>;
     markAllAsViewed(context: NotificationTargetContext): Promise<void>;

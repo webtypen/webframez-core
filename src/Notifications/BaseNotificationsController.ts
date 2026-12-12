@@ -9,6 +9,21 @@ import {
     NotificationTargetValidationError,
 } from "./NotificationService";
 
+const inboxActions = new Set(["list", "counts", "details", "mark_one_as_read", "mark_all_as_read", "mark_all_as_viewed"]);
+
+/** Reuse the authorized HTTP actions and payloads, with no administrative operations on inbox transports. */
+export async function dispatchNotifications(
+    req: Request,
+    controller = new BaseNotificationsController(),
+): Promise<{ statusCode: number; body: any }> {
+    if (!inboxActions.has(req.body?.__type)) {
+        return { statusCode: 400, body: { status: "error", message: "Invalid notification request." } };
+    }
+    const res = new Response();
+    await controller.endpoint(req, res);
+    return { statusCode: res.statusCode, body: res.content };
+}
+
 export class BaseNotificationsController extends Controller {
     async endpoint(req: Request, res: Response) {
         const actionName = this.getActionName(req.body?.__type);
@@ -20,7 +35,7 @@ export class BaseNotificationsController extends Controller {
     }
 
     private getActionName(type: any) {
-        return {
+        const actions: Record<string, string> = {
             list: "list",
             counts: "counts",
             details: "details",
@@ -31,7 +46,8 @@ export class BaseNotificationsController extends Controller {
             create: "create",
             preferences: "preferences",
             save_preferences: "savePreferences",
-        }[type as string];
+        };
+        return typeof type === "string" && Object.prototype.hasOwnProperty.call(actions, type) ? actions[type] : undefined;
     }
 
     protected getNotificationReference(req: Request) {
@@ -238,7 +254,7 @@ export class BaseNotificationsController extends Controller {
             context,
         );
         if (!notification) return this.notificationNotFound(res);
-        const entry = await NotificationService.markAsRead(notification);
+        const entry = await NotificationService.markAsRead(notification, context);
         return res.send({ status: "success", data: { entry: this.serializeNotification(entry) } });
     }
 

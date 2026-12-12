@@ -117,7 +117,7 @@ class ModelPersistence {
                     context.phase = "write";
                     const result = yield DataActivity_1.DataActivity.track(context.activity ? Object.assign(Object.assign({}, context.activity), { operationId: context.activity.operationId || context.operationId }) : {
                         model: input.model, action: input.action, request: context.request,
-                        operationId: context.operationId, before: () => context.before,
+                        operationId: context.operationId, before: () => context.before, values: () => context.after,
                         id: () => { var _a, _b, _c; return (_b = (_a = context.after) === null || _a === void 0 ? void 0 : _a[primaryKey]) !== null && _b !== void 0 ? _b : (_c = context.before) === null || _c === void 0 ? void 0 : _c[primaryKey]; },
                     }, () => write(context));
                     context.phase = "committed";

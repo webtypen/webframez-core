@@ -697,3 +697,31 @@ Microsoft-Mail-Dienst. Der Adapter überlässt die Erneuerung dieser
 bestehenden Tokens der jeweiligen Anwendung. Neue Verbindungen speichert
 Core. Eine ausdrücklich getrennte Core-Verbindung greift anschließend
 nicht auf den Legacy-Adapter zurück.
+
+## Revocable server connections
+
+Issue a short-lived, single-use connection ticket on a normal, authenticated POST.
+Use the existing origin and CSRF checks for cookie scopes and the authorization
+header for bearer scopes. Store the authenticated scope and session ID on the
+server. A session ID sent by a client is never proof of authentication.
+
+For each operation create a fresh Webframez Request and call
+`await scope.resolveBoundSession(req, binding.sessionId)` with the server-held
+binding. A null result terminates the connection. Resolution verifies that the
+session and account are still allowed, runs `onAuthenticate` and creates the
+same private context as ordinary authentication. Scope middleware and
+`authorizeMembership` can use that request. Resolve project membership and
+resource permissions for the operation. Do not copy the auth object into another
+request or reuse a request across messages.
+
+The default check does not update idle time. Use `{ active: true }` for actual
+user input only. Protocol pings, presence checks and server pushes stay passive.
+Never publish or log tokens, session IDs, connection tickets or user models.
+
+`SessionAuth.onRevoke(listener)` subscribes to committed session revocations,
+including refresh replay and account-wide revocation. Match issuer, audience,
+scope, optional environment and the session ID or subject. Call the returned
+unsubscribe function on shutdown. Events are local to the process. A
+multiprocess deployment must forward invalidations through its server-side
+adapter and still revalidate sessions periodically to cover expiry and missed
+events. Listener errors go to the central error handler.

@@ -7,6 +7,7 @@ declare class DBConnectionFacade {
     connections: {
         [key: string]: any;
     };
+    private readonly pendingConnections;
     getConnectionConfig(connection?: string): any;
     getConnectionDriver(connection?: string): any;
     /** Resolves ID handling without opening a connection. Core import stays side-effect free. */
@@ -14,6 +15,7 @@ declare class DBConnectionFacade {
     documentStore(connection: any): DocumentDatabase;
     getDocumentStore(connectionName?: string): Promise<DocumentDatabase>;
     getConnection(connectionName?: string): Promise<any>;
+    private openConnection;
     runQuery(query: QueryBuilder, options?: {
         [name: string]: any;
     }): Promise<any>;

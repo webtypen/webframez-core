@@ -19,6 +19,7 @@ const routing_1 = require("../routing");
 const http_1 = require("http");
 const Response_1 = require("./Response");
 const Request_1 = require("./Request");
+const RequestTiming_1 = require("../Hooks/RequestTiming");
 const querystring_1 = __importDefault(require("querystring"));
 const url_1 = __importDefault(require("url"));
 const ErrorHandler_1 = require("../ErrorHandling/ErrorHandler");
@@ -29,11 +30,7 @@ function requestTelemetryAttributes(request) {
     }
     const target = request.url;
     const path = target.indexOf("?") >= 0 ? target.substring(0, target.indexOf("?")) : target;
-    return {
-        "url.path": path,
-        "http.target": target,
-        "webframez.request.path": path,
-    };
+    return Object.assign({ "url.path": path, "http.target": target, "webframez.request.path": path }, (0, RequestTiming_1.timingAttributes)());
 }
 class RouterFacade {
     constructor() {
@@ -50,30 +47,63 @@ class RouterFacade {
          */
         this.mode = null;
         this.maxRequestBodySizeBytes = 10 * 1024 * 1024;
-        /**
-         * GET Route Store
-         */
-        this.routesGET = {};
-        /** Explicit HEAD routes, with the same middleware and domain matching as GET. */
-        this.routesHEAD = {};
-        /**
-         * POST Route Store
-         */
-        this.routesPOST = {};
-        /**
-         * PUT Route Store
-         */
-        this.routesPUT = {};
-        /**
-         * PATCH Route Store
-         */
-        this.routesPATCH = {};
-        /**
-         * DELETE Route Store
-         */
-        this.routesDELETE = {};
-        this.routeRegexCache = new Map();
+        this.routeIndexes = new WeakMap();
+        this.routeStores = this.createRouteStores();
+        this.domainFilters = new WeakMap();
+        this.routePatternCache = new Map();
         this.domainRegexCache = new Map();
+    }
+    createRouteStores() {
+        const stores = new Map();
+        for (const method of ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]) {
+            const routes = {};
+            stores.set(method, routes);
+            this.routeIndexes.set(routes, { prefixes: new Map(), nextOrder: 0 });
+        }
+        return stores;
+    }
+    exposeRouteStore(method) {
+        const routes = this.routeStores.get(method);
+        // Legacy consumers may retain and mutate any nested route or array after reading it.
+        // Fall back to live traversal for that method until the next init.
+        this.routeIndexes.delete(routes);
+        return routes;
+    }
+    get routesGET() {
+        return this.exposeRouteStore("GET");
+    }
+    set routesGET(routes) {
+        this.routeStores.set("GET", routes);
+    }
+    get routesHEAD() {
+        return this.exposeRouteStore("HEAD");
+    }
+    set routesHEAD(routes) {
+        this.routeStores.set("HEAD", routes);
+    }
+    get routesPOST() {
+        return this.exposeRouteStore("POST");
+    }
+    set routesPOST(routes) {
+        this.routeStores.set("POST", routes);
+    }
+    get routesPUT() {
+        return this.exposeRouteStore("PUT");
+    }
+    set routesPUT(routes) {
+        this.routeStores.set("PUT", routes);
+    }
+    get routesPATCH() {
+        return this.exposeRouteStore("PATCH");
+    }
+    set routesPATCH(routes) {
+        this.routeStores.set("PATCH", routes);
+    }
+    get routesDELETE() {
+        return this.exposeRouteStore("DELETE");
+    }
+    set routesDELETE(routes) {
+        this.routeStores.set("DELETE", routes);
     }
     /**
      * Load the application-routes
@@ -88,13 +118,9 @@ class RouterFacade {
             options && options.maxRequestBodySizeBytes !== undefined
                 ? options.maxRequestBodySizeBytes
                 : 10 * 1024 * 1024;
-        this.routesGET = {};
-        this.routesHEAD = {};
-        this.routesPOST = {};
-        this.routesPUT = {};
-        this.routesPATCH = {};
-        this.routesDELETE = {};
-        this.routeRegexCache.clear();
+        this.routeStores = this.createRouteStores();
+        this.domainFilters = new WeakMap();
+        this.routePatternCache.clear();
         this.domainRegexCache.clear();
         // Load routes
         if (options.routesFunction) {
@@ -147,46 +173,63 @@ class RouterFacade {
         else {
             routeConf.component = component;
         }
-        this.getRouteRegex(path);
-        for (const domain of this.getRouteDomainFilters(routeConf)) {
+        this.getRoutePattern(path);
+        for (const domain of this.cachedDomainFilters(routeConf)) {
             this.getDomainRegex(domain);
         }
-        if (type === "GET") {
-            if (!this.routesGET[path]) {
-                this.routesGET[path] = [];
-            }
-            this.routesGET[path].push(routeConf);
+        const routes = this.routeStores.get(type);
+        if (!routes)
+            return;
+        if (!routes[path]) {
+            const candidates = [];
+            routes[path] = candidates;
+            const index = this.routeIndexes.get(routes);
+            if (index)
+                this.indexRouteGroup(index, path, candidates);
         }
-        else if (type === "HEAD") {
-            if (!this.routesHEAD[path]) {
-                this.routesHEAD[path] = [];
-            }
-            this.routesHEAD[path].push(routeConf);
+        routes[path].push(routeConf);
+    }
+    indexRouteGroup(index, path, candidates) {
+        const token = path.search(/\/:\w|\/\*|\*/);
+        if (token < 0)
+            return; // Static paths are handled by the exact lookup.
+        // For inline stars (/asset-*) only complete preceding segments are safe to index.
+        const end = path[token] === "/" ? token : Math.max(0, path.lastIndexOf("/", token));
+        const prefix = path.slice(0, end);
+        let groups = index.prefixes.get(prefix);
+        if (!groups) {
+            groups = [];
+            index.prefixes.set(prefix, groups);
         }
-        else if (type === "POST") {
-            if (!this.routesPOST[path]) {
-                this.routesPOST[path] = [];
+        groups.push({ order: index.nextOrder++, candidates });
+    }
+    routeCandidates(routes, url) {
+        const index = this.routeIndexes.get(routes);
+        if (!index)
+            return Object.values(routes);
+        let groups = index.prefixes.get("");
+        let merged = false;
+        for (let start = 1; start <= url.length;) {
+            const slash = url.indexOf("/", start);
+            const end = slash < 0 ? url.length : slash;
+            const next = index.prefixes.get(url.slice(0, end));
+            if (next) {
+                if (groups) {
+                    groups = groups.concat(next);
+                    merged = true;
+                }
+                else {
+                    groups = next;
+                }
             }
-            this.routesPOST[path].push(routeConf);
+            start = end + 1;
         }
-        else if (type === "PUT") {
-            if (!this.routesPUT[path]) {
-                this.routesPUT[path] = [];
-            }
-            this.routesPUT[path].push(routeConf);
-        }
-        else if (type === "PATCH") {
-            if (!this.routesPATCH[path]) {
-                this.routesPATCH[path] = [];
-            }
-            this.routesPATCH[path].push(routeConf);
-        }
-        else if (type === "DELETE") {
-            if (!this.routesDELETE[path]) {
-                this.routesDELETE[path] = [];
-            }
-            this.routesDELETE[path].push(routeConf);
-        }
+        if (!groups)
+            return [];
+        // Merging broader and narrower prefixes must not change registration order.
+        if (merged)
+            groups.sort((left, right) => left.order - right.order);
+        return groups.map((group) => group.candidates);
     }
     /**
      * Loads the matching route based on the request-url
@@ -203,45 +246,9 @@ class RouterFacade {
             : req.url.indexOf("#") > 0
                 ? req.url.substring(0, req.url.indexOf("#"))
                 : req.url;
-        if (req.method === "GET") {
-            return this.dissolveRoute(this.routesGET, cleanUrl, req);
-        }
-        else if (req.method === "HEAD") {
-            return this.dissolveRoute(this.routesHEAD, cleanUrl, req);
-        }
-        else if (req.method === "POST") {
-            return this.dissolveRoute(this.routesPOST, cleanUrl, req);
-        }
-        else if (req.method === "PUT") {
-            return this.dissolveRoute(this.routesPUT, cleanUrl, req);
-        }
-        else if (req.method === "PATCH") {
-            return this.dissolveRoute(this.routesPATCH, cleanUrl, req);
-        }
-        else if (req.method === "DELETE") {
-            return this.dissolveRoute(this.routesDELETE, cleanUrl, req);
-        }
-        else if (req.method === "OPTIONS") {
-            if (req.headers["access-control-request-method"] === "GET") {
-                return this.dissolveRoute(this.routesGET, cleanUrl, req);
-            }
-            else if (req.headers["access-control-request-method"] === "HEAD") {
-                return this.dissolveRoute(this.routesHEAD, cleanUrl, req);
-            }
-            else if (req.headers["access-control-request-method"] === "POST") {
-                return this.dissolveRoute(this.routesPOST, cleanUrl, req);
-            }
-            else if (req.headers["access-control-request-method"] === "PUT") {
-                return this.dissolveRoute(this.routesPUT, cleanUrl, req);
-            }
-            else if (req.headers["access-control-request-method"] === "PATCH") {
-                return this.dissolveRoute(this.routesPATCH, cleanUrl, req);
-            }
-            else if (req.headers["access-control-request-method"] === "DELETE") {
-                return this.dissolveRoute(this.routesDELETE, cleanUrl, req);
-            }
-        }
-        return null;
+        const method = req.method === "OPTIONS" ? req.headers["access-control-request-method"] : req.method;
+        const routes = this.routeStores.get(method);
+        return routes ? this.dissolveRoute(routes, cleanUrl, req) : null;
     }
     /**
      * Extrahiert die Parameterwerte aus einer URL basierend auf einem Routenpfad.
@@ -251,59 +258,45 @@ class RouterFacade {
      */
     extractParams(path, match) {
         const params = {};
-        const paramNames = path.match(/\/:\w+\??/g) || [];
-        const wildcards = path.match(/\/\*\*|\/\*|\*\*/g) || [];
-        // Extract named parameters
-        paramNames.forEach((param, index) => {
-            params[param.substring(2).replace("?", "")] = match[index + 1] || null;
-        });
-        // Extract wildcard parameters
-        let wildcardIndex = paramNames.length + 1;
-        wildcards.forEach((wildcard, index) => {
-            if (wildcard === "/**") {
-                params["wildcard"] = match[wildcardIndex] || "";
-            }
-            else if (wildcard === "/*") {
-                params["splat"] = match[wildcardIndex] || "";
-            }
-            else if (wildcard === "**") {
-                params["wildcard"] = match[wildcardIndex] || "";
-            }
-            else if (wildcard === "*") {
-                params["splat"] = match[wildcardIndex] || "";
-            }
-            wildcardIndex++;
-        });
+        const { parameters } = this.getRoutePattern(path);
+        for (let index = 0; index < parameters.length; index++) {
+            const { name, defaultValue } = parameters[index];
+            params[name] = match[index + 1] || defaultValue;
+        }
         return params;
     }
     escapeRegexPart(value) {
         return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     }
-    buildRouteRegex(path) {
-        const placeholders = [];
-        const addPlaceholder = (fragment) => {
-            const key = "__WFZ_TOKEN_" + placeholders.length + "__";
-            placeholders.push(fragment);
-            return key;
-        };
-        const withPlaceholders = path
-            .replace(/\/:\w+\?/g, () => addPlaceholder("(?:/([^/]+))?"))
-            .replace(/\/:\w+/g, () => addPlaceholder("/([^/]+)"))
-            .replace(/\/\*\*/g, () => addPlaceholder("/(.*)"))
-            .replace(/\/\*/g, () => addPlaceholder("(?:/(.*))?"))
-            .replace(/\*\*/g, () => addPlaceholder("(.*)"))
-            .replace(/\*/g, () => addPlaceholder("(.*)"));
-        const escaped = this.escapeRegexPart(withPlaceholders);
-        const regexString = "^" + escaped.replace(/__WFZ_TOKEN_(\d+)__/g, (all, tokenIndex) => placeholders[tokenIndex]) + "$";
-        return new RegExp(regexString);
-    }
-    getRouteRegex(path) {
-        let regex = this.routeRegexCache.get(path);
-        if (!regex) {
-            regex = this.buildRouteRegex(path);
-            this.routeRegexCache.set(path, regex);
+    buildRouteRegex(path, parameters) {
+        const tokens = /\/:(\w+)(\?)?|\/?(\*{1,2})/g;
+        let source = "^";
+        let offset = 0;
+        let token;
+        // Emit each capture and its parameter together, in path order.
+        while ((token = tokens.exec(path))) {
+            const [fragment, name, optional, stars] = token;
+            source += this.escapeRegexPart(path.slice(offset, token.index));
+            if (name) {
+                parameters === null || parameters === void 0 ? void 0 : parameters.push({ name, defaultValue: null });
+                source += optional ? "(?:/([^/]+))?" : "/([^/]+)";
+            }
+            else {
+                parameters === null || parameters === void 0 ? void 0 : parameters.push({ name: stars === "**" ? "wildcard" : "splat", defaultValue: "" });
+                source += fragment === "/*" ? "(?:/(.*))?" : fragment === "/**" ? "/(.*)" : "(.*)";
+            }
+            offset = tokens.lastIndex;
         }
-        return regex;
+        return new RegExp(source + this.escapeRegexPart(path.slice(offset)) + "$");
+    }
+    getRoutePattern(path) {
+        let pattern = this.routePatternCache.get(path);
+        if (!pattern) {
+            const parameters = [];
+            pattern = { regex: this.buildRouteRegex(path, parameters), parameters };
+            this.routePatternCache.set(path, pattern);
+        }
+        return pattern;
     }
     getDomainRegex(domain) {
         let regex = this.domainRegexCache.get(domain);
@@ -376,6 +369,19 @@ class RouterFacade {
             .filter((domain) => !!domain);
         return [...new Set(domains)];
     }
+    cachedDomainFilters(route) {
+        var _a;
+        const domains = (_a = route.options) === null || _a === void 0 ? void 0 : _a.domains;
+        if (!Array.isArray(domains) || !domains.length)
+            return [];
+        const cached = this.domainFilters.get(route);
+        if (cached && domains.length === cached.source.length && cached.source.every((value, i) => value === domains[i])) {
+            return cached.filters;
+        }
+        const filters = this.getRouteDomainFilters(route);
+        this.domainFilters.set(route, { source: [...domains], filters });
+        return filters;
+    }
     buildDomainRegex(domainFilter) {
         const escapedSegments = domainFilter.split("*").map((segment) => this.escapeRegexPart(segment));
         const regexBody = escapedSegments.join("(.*)");
@@ -394,12 +400,13 @@ class RouterFacade {
             wildcard: wildcardValue,
         };
     }
-    resolveDomainMatch(routeObj, request) {
-        const domainFilters = this.getRouteDomainFilters(routeObj);
+    resolveDomainMatch(routeObj, request, lookup = {}) {
+        var _a;
+        const domainFilters = this.cachedDomainFilters(routeObj);
         if (domainFilters.length < 1) {
             return { matches: true, matchedDomain: null, wildcard: null };
         }
-        const hostCandidates = this.getRequestHostCandidates(request);
+        const hostCandidates = ((_a = lookup.hosts) !== null && _a !== void 0 ? _a : (lookup.hosts = this.getRequestHostCandidates(request)));
         for (const hostCandidate of hostCandidates) {
             for (const domainFilter of domainFilters) {
                 const match = this.matchDomainFilter(hostCandidate, domainFilter);
@@ -429,10 +436,11 @@ class RouterFacade {
      * @returns
      */
     dissolveRoute(routes, url, request) {
+        const lookup = {};
         const exactRouteCandidates = routes[url];
         if (exactRouteCandidates && exactRouteCandidates.length > 0) {
             for (const routeObj of exactRouteCandidates) {
-                const domainMatch = this.resolveDomainMatch(routeObj, request);
+                const domainMatch = this.resolveDomainMatch(routeObj, request, lookup);
                 if (!domainMatch.matches) {
                     continue;
                 }
@@ -443,17 +451,16 @@ class RouterFacade {
                 return Object.assign(Object.assign({}, routeObj), { params: {} });
             }
         }
-        for (const route in routes) {
-            const routeCandidates = routes[route];
-            if (!Array.isArray(routeCandidates)) {
+        for (const routeCandidates of this.routeCandidates(routes, url)) {
+            if (routeCandidates === exactRouteCandidates || !Array.isArray(routeCandidates)) {
                 continue;
             }
             for (const routeObj of routeCandidates) {
-                const match = url.match(this.getRouteRegex(routeObj.path));
+                const match = url.match(this.getRoutePattern(routeObj.path).regex);
                 if (!match) {
                     continue;
                 }
-                const domainMatch = this.resolveDomainMatch(routeObj, request);
+                const domainMatch = this.resolveDomainMatch(routeObj, request, lookup);
                 if (!domainMatch.matches) {
                     continue;
                 }
@@ -474,7 +481,7 @@ class RouterFacade {
      */
     handleRequest(req, res, options) {
         return __awaiter(this, void 0, void 0, function* () {
-            return ErrorHandler_1.ErrorHandler.withContext({ applicationType: this.mode === "aws-lambda" ? "LambdaApplication" : "WebApplication", scope: "controller", operationId: WebframezHooks_1.WebframezHooks.createOperationId("request") }, () => this.handleRequestScoped(req, res, options));
+            return ErrorHandler_1.ErrorHandler.withContext({ applicationType: this.mode === "aws-lambda" ? "LambdaApplication" : "WebApplication", scope: "controller", operationId: WebframezHooks_1.WebframezHooks.createOperationId("request") }, () => (0, RequestTiming_1.withRequestTiming)(() => this.handleRequestScoped(req, res, options)));
         });
     }
     handleRequestScoped(req, res, options) {
@@ -535,6 +542,10 @@ class RouterFacade {
                 }
                 return errorResult;
             }
+            if (res && typeof res.once === "function")
+                (0, Request_1.bindRequestSignal)(request, res);
+            if (res === null || res === void 0 ? void 0 : res.destroyed)
+                return;
             return DataActivity_1.DataActivity.withRequest(request, () => DataActivity_1.DataActivity.withContext({ requestId: httpOperationId }, () => this.handleActivityRequest(request, res, httpOperationId)));
         });
     }
@@ -542,7 +553,9 @@ class RouterFacade {
         var _a;
         return __awaiter(this, void 0, void 0, function* () {
             let routeOperationId = null;
+            const routeDone = (0, RequestTiming_1.startTiming)("route");
             const route = this.dissolve(request);
+            routeDone === null || routeDone === void 0 ? void 0 : routeDone();
             const response = new Response_1.Response({ mode: this.mode });
             if (res) {
                 response.setServerResponse(res);
@@ -576,7 +589,15 @@ class RouterFacade {
                 return missingRouteResult;
             }
             try {
-                yield this.handleMiddleware(route, request, response);
+                const middlewareDone = (0, RequestTiming_1.startTiming)("middleware");
+                try {
+                    yield this.handleMiddleware(route, request, response);
+                }
+                finally {
+                    middlewareDone === null || middlewareDone === void 0 ? void 0 : middlewareDone();
+                }
+                if ((res === null || res === void 0 ? void 0 : res.destroyed) && !res.writableFinished)
+                    return;
                 if (request.method === "OPTIONS" && !request.skipOptionsForward) {
                     const optionsResult = this.handleReturn(request, response, "");
                     if (WebframezHooks_1.WebframezHooks.hasListeners("http.request.end")) {
@@ -695,7 +716,7 @@ class RouterFacade {
                             error: e.reason || e,
                             request,
                             response,
-                            attributes: Object.assign(Object.assign({ "http.request.method": request.method, "http.response.status_code": 500, "url.template": route.path, "webframez.route": route.path }, requestTelemetryAttributes(request)), { "webframez.mode": this.mode }),
+                            attributes: Object.assign(Object.assign({ "http.request.method": request.method, "http.response.status_code": response.statusCode, "url.template": route.path, "webframez.route": route.path }, requestTelemetryAttributes(request)), { "webframez.mode": this.mode }),
                         });
                     }
                     return middlewareErrorResult;
@@ -724,7 +745,7 @@ class RouterFacade {
                             error: e,
                             attributes: {
                                 "http.request.method": request.method,
-                                "http.response.status_code": 500,
+                                "http.response.status_code": response.statusCode,
                                 "url.template": route.path,
                                 "webframez.route": route.path,
                             },
@@ -739,7 +760,7 @@ class RouterFacade {
                         error: e,
                         request,
                         response,
-                        attributes: Object.assign(Object.assign({ "http.request.method": request.method, "http.response.status_code": 500, "url.template": route.path, "webframez.route": route.path }, requestTelemetryAttributes(request)), { "webframez.mode": this.mode }),
+                        attributes: Object.assign(Object.assign({ "http.request.method": request.method, "http.response.status_code": response.statusCode, "url.template": route.path, "webframez.route": route.path }, requestTelemetryAttributes(request)), { "webframez.mode": this.mode }),
                     });
                 }
                 return errorResult;
@@ -883,34 +904,27 @@ class RouterFacade {
         });
     }
     handleReturn(request, response, body) {
-        const contentType = response.headers["content-type"] || request.headers["content-type"] || "";
         if (response.res && response.res instanceof http_1.ServerResponse) {
-            if (!response.res.statusCode) {
-                response.res.statusCode = 200;
-            }
-            // @Todo
-            if (typeof body === "object" && !Buffer.isBuffer(body)) {
-                // if (!response.res.headersSent) {
-                //     response.header("Content-Type", "application/json");
-                // }
-                // if (!response.res.writableEnded) {
-                //     response.res.write(JSON.stringify(body));
-                // }
-            }
-            else {
-                // if(!response.res.)
-                // if (!response.res.writableEnded) {
-                //     response.res.write(body);
-                // }
-            }
-            response.end();
+            if (!response.res.writableEnded)
+                response.end();
             return;
         }
-        return {
-            statusCode: response.statusCode ? response.statusCode : 200,
-            body: contentType.includes("application/json") ? JSON.stringify(body) : body,
-            headers: response.headers,
-        };
+        // Lambda uses the payload passed to send(), including when the handler returns the fluent Response.
+        const content = response.content !== undefined || body === response ? response.content : body;
+        const { statusCode, headers } = response;
+        if (request.method === "HEAD" || statusCode === 204 || statusCode === 304 || content === undefined) {
+            return { statusCode, headers, body: "" };
+        }
+        if (Buffer.isBuffer(content)) {
+            return { statusCode, headers, body: content.toString("base64"), isBase64Encoded: true };
+        }
+        if (typeof content === "string") {
+            return { statusCode, headers, body: content };
+        }
+        if (!Object.keys(headers).some((key) => key.toLowerCase() === "content-type")) {
+            response.header("content-type", "application/json");
+        }
+        return { statusCode, headers, body: JSON.stringify(content) };
     }
     handleError(request, response, statusCode, error) {
         if (error) {
@@ -921,33 +935,21 @@ class RouterFacade {
         }
         const errorMessage = ErrorHandler_1.ErrorHandler.publicMessage(error, statusCode);
         let data = "";
-        const contentType = response.headers["content-type"] || request.headers["content-type"] || "";
+        const typeHeader = Object.keys(response.headers).find((key) => key.toLowerCase() === "content-type") || "Content-Type";
+        const contentType = response.headers[typeHeader] || request.headers["content-type"] || "";
         if (contentType.includes("application/json")) {
-            if (response.res && response.res instanceof http_1.ServerResponse) {
-                response.header("Content-Type", "application/json");
-            }
+            response.header(typeHeader, "application/json");
             data = {
                 status: "error",
                 message: errorMessage,
             };
         }
         else {
-            if (response.res && response.res instanceof http_1.ServerResponse) {
-                response.header("Content-Type", "text/html");
-            }
+            response.header(typeHeader, "text/html");
             data = "<div>" + errorMessage.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;") + "</div>";
         }
-        if (response.res && response.res instanceof http_1.ServerResponse) {
-            response.status(statusCode);
-            response.send(data);
-            response.end();
-            return;
-        }
-        return {
-            statusCode: statusCode,
-            body: contentType.includes("application/json") ? JSON.stringify(data) : data,
-            headers: response.headers,
-        };
+        response.status(statusCode).send(data);
+        return this.handleReturn(request, response, data);
     }
 }
 exports.Router = new RouterFacade();

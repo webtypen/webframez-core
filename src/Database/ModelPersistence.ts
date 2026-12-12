@@ -110,7 +110,7 @@ export class ModelPersistence {
                 context.phase = "write";
                 const result = await DataActivity.track(context.activity ? { ...context.activity, operationId: context.activity.operationId || context.operationId } : {
                     model: input.model, action: input.action, request: context.request,
-                    operationId: context.operationId, before: () => context.before,
+                    operationId: context.operationId, before: () => context.before, values: () => context.after,
                     id: () => context.after?.[primaryKey] ?? context.before?.[primaryKey],
                 }, () => write(context));
                 context.phase = "committed";

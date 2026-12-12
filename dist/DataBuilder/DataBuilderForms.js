@@ -67,13 +67,21 @@ class DataBuilderForms {
             this.forms.set(key, { model: ctor });
         return this;
     }
-    resolve(type, req) {
+    resolve(type, req, restrict = false) {
         var _a, _b, _c, _d, _e, _f;
         return __awaiter(this, void 0, void 0, function* () {
             const definition = this.forms.get(type.key);
             if (!definition) {
                 const forms = typeof type.forms === "function" ? yield type.forms(req) : type.forms;
-                return { type: Object.assign(Object.assign({}, type), { dataActivity: (_b = (_a = forms === null || forms === void 0 ? void 0 : forms.main) === null || _a === void 0 ? void 0 : _a.dataActivity) !== null && _b !== void 0 ? _b : type.dataActivity }), structured: false };
+                const resolved = Object.assign(Object.assign({}, type), { dataActivity: (_b = (_a = forms === null || forms === void 0 ? void 0 : forms.main) === null || _a === void 0 ? void 0 : _a.dataActivity) !== null && _b !== void 0 ? _b : type.dataActivity });
+                if (restrict) {
+                    const fields = typeof type.schema.fields === "function" ? yield type.schema.fields(req) : type.schema.fields;
+                    const main = forms === null || forms === void 0 ? void 0 : forms.main;
+                    const layout = typeof (main === null || main === void 0 ? void 0 : main.fields) === "function" ? yield main.fields(req) : main === null || main === void 0 ? void 0 : main.fields;
+                    resolved.schema = Object.assign(Object.assign({}, type.schema), { fields: layout ? (0, formScope_1.formSchema)(fields, layout, true) : fields });
+                    resolved.forms = main && layout ? { main: Object.assign(Object.assign({}, main), { fields: layout }) } : forms;
+                }
+                return { type: resolved, structured: false };
             }
             const fields = typeof type.schema.fields === "function" ? yield type.schema.fields(req) : type.schema.fields;
             const context = { request: req, model: definition.model, data: (_c = req.body) === null || _c === void 0 ? void 0 : _c.data, id: (_d = req.body) === null || _d === void 0 ? void 0 : _d.__builder_id };
@@ -82,7 +90,7 @@ class DataBuilderForms {
             const options = form ? yield form.options(context) : {};
             return {
                 structured: true,
-                type: Object.assign(Object.assign({}, type), { dataActivity: (_f = (_e = form === null || form === void 0 ? void 0 : form.dataActivity) !== null && _e !== void 0 ? _e : options.dataActivity) !== null && _f !== void 0 ? _f : type.dataActivity, schema: Object.assign(Object.assign({}, type.schema), { fields: (0, formScope_1.formSchema)(fields, layout) }), forms: { main: Object.assign(Object.assign({}, options), { fields: layout }) } }),
+                type: Object.assign(Object.assign({}, type), { dataActivity: (_f = (_e = form === null || form === void 0 ? void 0 : form.dataActivity) !== null && _e !== void 0 ? _e : options.dataActivity) !== null && _f !== void 0 ? _f : type.dataActivity, schema: Object.assign(Object.assign({}, type.schema), { fields: (0, formScope_1.formSchema)(fields, layout, restrict) }), forms: { main: Object.assign(Object.assign({}, options), { fields: layout }) } }),
             };
         });
     }

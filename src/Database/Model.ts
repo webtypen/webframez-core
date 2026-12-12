@@ -14,7 +14,7 @@ export function hasOne(modelGetter: () => any, foreignKey: string, localKey?: st
     return function (target: any, propertyKey: string, v2?: any) {
         Object.defineProperty(target, propertyKey, {
             value: async function (options?: any) {
-                if ((!options || !options.force) && this.__dependencies && this.__dependencies[propertyKey] !== undefined) {
+                if (!options?.query && !options?.force && this.__dependencies?.[propertyKey] !== undefined) {
                     return this.__dependencies[propertyKey];
                 }
 
@@ -48,7 +48,7 @@ export function hasMany(modelGetter: () => any, foreignKey: string, localKey?: s
     return function (target: any, propertyKey: string) {
         Object.defineProperty(target, propertyKey, {
             value: async function (options?: any) {
-                if ((!options || !options.force) && this.__dependencies && this.__dependencies[propertyKey] !== undefined) {
+                if (!options?.query && !options?.force && this.__dependencies?.[propertyKey] !== undefined) {
                     return this.__dependencies[propertyKey];
                 }
 
@@ -82,7 +82,7 @@ export function hasManyArray(modelGetter: () => any, localArrayKey: string, fore
     return function (target: any, propertyKey: string) {
         Object.defineProperty(target, propertyKey, {
             value: async function (options?: any) {
-                if ((!options || !options.force) && this.__dependencies && this.__dependencies[propertyKey] !== undefined) {
+                if (!options?.query && !options?.force && this.__dependencies?.[propertyKey] !== undefined) {
                     return this.__dependencies[propertyKey];
                 }
 
@@ -110,6 +110,10 @@ export function hasManyArray(modelGetter: () => any, localArrayKey: string, fore
             configurable: true,
         });
     };
+}
+
+function hasPrimaryKey(value: unknown): boolean {
+    return value === 0 || Boolean(value);
 }
 
 export class Model {
@@ -349,8 +353,9 @@ export class Model {
         }
         let status: any = null;
         await DataActivity.track({ model: this, action: "save",
-            id: () => this[this.__primaryKey] ?? status?.insertedId }, async () => {
-            if (this[this.__primaryKey] !== undefined && this[this.__primaryKey]) {
+            id: () => this[this.__primaryKey] ?? status?.insertedId, result: () => status,
+            values: () => this.getModelData() }, async () => {
+            if (hasPrimaryKey(this[this.__primaryKey])) {
                 // Update
                 status = await DBConnection.execute({
                     type: "updateOne",
@@ -395,12 +400,13 @@ export class Model {
             });
             return;
         }
-        if (!this[this.__primaryKey]) {
+        if (!hasPrimaryKey(this[this.__primaryKey])) {
             throw new Error("Missing primary-key-value for update ...");
         }
 
-        await DataActivity.track({ model: this, action: "save" }, async () => {
-            await DBConnection.execute({
+        let status: any;
+        await DataActivity.track({ model: this, action: "save", values: () => updateData, result: () => status }, async () => {
+            status = await DBConnection.execute({
                 type: "updateOne",
                 table: this.__table,
                 primaryKey: this.__primaryKey,
@@ -426,7 +432,7 @@ export class Model {
             this.__is_deleted = true;
             return true;
         }
-        if (!this[this.__primaryKey]) {
+        if (!hasPrimaryKey(this[this.__primaryKey])) {
             return false;
         }
 

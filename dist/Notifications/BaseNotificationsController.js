@@ -9,9 +9,24 @@ var __awaiter = (this && this.__awaiter) || function (thisArg, _arguments, P, ge
     });
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.BaseNotificationsController = void 0;
+exports.BaseNotificationsController = exports.dispatchNotifications = void 0;
 const Controller_1 = require("../Controller/Controller");
+const Response_1 = require("../Router/Response");
 const NotificationService_1 = require("./NotificationService");
+const inboxActions = new Set(["list", "counts", "details", "mark_one_as_read", "mark_all_as_read", "mark_all_as_viewed"]);
+/** Reuse the authorized HTTP actions and payloads, with no administrative operations on inbox transports. */
+function dispatchNotifications(req, controller = new BaseNotificationsController()) {
+    var _a;
+    return __awaiter(this, void 0, void 0, function* () {
+        if (!inboxActions.has((_a = req.body) === null || _a === void 0 ? void 0 : _a.__type)) {
+            return { statusCode: 400, body: { status: "error", message: "Invalid notification request." } };
+        }
+        const res = new Response_1.Response();
+        yield controller.endpoint(req, res);
+        return { statusCode: res.statusCode, body: res.content };
+    });
+}
+exports.dispatchNotifications = dispatchNotifications;
 class BaseNotificationsController extends Controller_1.Controller {
     endpoint(req, res) {
         var _a;
@@ -25,7 +40,7 @@ class BaseNotificationsController extends Controller_1.Controller {
         });
     }
     getActionName(type) {
-        return {
+        const actions = {
             list: "list",
             counts: "counts",
             details: "details",
@@ -36,7 +51,8 @@ class BaseNotificationsController extends Controller_1.Controller {
             create: "create",
             preferences: "preferences",
             save_preferences: "savePreferences",
-        }[type];
+        };
+        return typeof type === "string" && Object.prototype.hasOwnProperty.call(actions, type) ? actions[type] : undefined;
     }
     getNotificationReference(req) {
         var _a, _b, _c, _d, _e, _f, _g, _h;
@@ -253,7 +269,7 @@ class BaseNotificationsController extends Controller_1.Controller {
             const notification = yield NotificationService_1.NotificationService.getNotificationForTarget(this.getNotificationReference(req), context);
             if (!notification)
                 return this.notificationNotFound(res);
-            const entry = yield NotificationService_1.NotificationService.markAsRead(notification);
+            const entry = yield NotificationService_1.NotificationService.markAsRead(notification, context);
             return res.send({ status: "success", data: { entry: this.serializeNotification(entry) } });
         });
     }

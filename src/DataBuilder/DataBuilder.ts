@@ -1,3 +1,4 @@
+import { randomUUID } from "crypto";
 import { DataActivity } from "../DataActivity/DataActivity";
 import type { DataActivityWrite } from "../DataActivity/DataActivityTypes";
 import { Config } from "../Config";
@@ -8,6 +9,9 @@ import { DBConnection } from "../Database/DBConnection";
 import { DataBuilderFieldType, DataBuilderFieldTypeInstance } from "./DataBuilderFieldType";
 import { DataBuilderValidationType } from "./DataBuilderValidationType";
 import { DataBuilderForms } from "./DataBuilderForms";
+import {
+    DataBuilderCollaboration, DataBuilderConflict, formAccess, recordRevision, revisionCondition, supportsRevision,
+} from "./DataBuilderCollaboration";
 import { DataBuilderFieldsProcessor } from "./DataBuilderFieldsProcessor";
 import { fieldsForFrontend, typeForFrontend } from "./DataBuilderFrontend";
 import { expandFormDocument, formDocumentUpdate } from "./DataBuilderDocument";
@@ -21,7 +25,7 @@ export class DataBuilder {
     private readonly forms = new DataBuilderForms((type) => this.registerType(type));
     private readonly fields: DataBuilderFieldsProcessor;
 
-    constructor(private readonly connection?: string) {
+    constructor(private readonly connection?: string, private readonly revisionMode: boolean | "if-supported" = false) {
         this.fields = new DataBuilderFieldsProcessor(connection, this);
     }
 
@@ -29,8 +33,28 @@ export class DataBuilder {
         return DBConnection.objectId(value, this.connection);
     }
 
-    private resolveType(req: Request) {
-        return this.forms.resolve(this.getTypeFromRequest(req), req);
+    private guarded(req: Request) {
+        return this.revisionMode === true || (this.revisionMode === "if-supported" && supportsRevision(this.getTypeFromRequest(req)));
+    }
+
+    private async resolveType(req: Request) {
+        const resolved = await this.forms.resolve(this.getTypeFromRequest(req), req, this.guarded(req));
+        if (!this.guarded(req)) return { ...resolved, access: undefined };
+        if (!supportsRevision(resolved.type)) {
+            throw Object.assign(new Error("This form requires custom persistence."), { statusCode: 422, code: "revision_unsupported" });
+        }
+        const access = await formAccess(resolved.type, req, key => this.getFieldTypeInstance(key)?.type || key);
+        const type = { ...resolved.type, schema: { ...resolved.type.schema, fields: access.readable } };
+        return { type, structured: resolved.structured, access };
+    }
+
+    /** Verify record access before returning shared, writable bindings to a server transport. */
+    async collaboration(req: Request): Promise<DataBuilderCollaboration> {
+        if (!this.guarded(req) || !supportsRevision(this.getTypeFromRequest(req))) return { revisioned: false, fields: {} };
+        const { type, access } = await this.resolveType(req);
+        const revision = req.body?.__builder_id === "new" ? "new"
+            : recordRevision((await this.loadElement(await DBConnection.getDocumentStore(this.connection), type, req)).element);
+        return { revisioned: true, revision, fields: access!.shared };
     }
 
     private activity(type: DataBuilderType, req: Request, db: DocumentDatabase, action: "save" | "delete", id: () => any, before: any): DataActivityWrite {
@@ -39,8 +63,10 @@ export class DataBuilder {
             model: type.model, collection: type.schema.collection, primaryKey,
             connection: this.connection ?? Config.get("database.defaultConnection"),
             action, setting: type.dataActivity, request: req,
-            source: { type: "databuilder", name: type.key }, id, before: () => before,
-            load: async value => {
+            source: { type: "databuilder", name: type.key }, id, primaryKeyPlain: type.schema.primaryKeyPlain,
+            // A custom aggregation may project, filter or add virtual fields. Only compare persisted documents.
+            before: before === undefined ? undefined : () => before,
+            fallbackLoad: async value => {
                 if (value == null) return null;
                 const normalized = type.schema.primaryKeyPlain ? String(value) : await this.objectId(value);
                 return db.collection(type.schema.collection!).findOne({ [primaryKey]: { $in: [value, String(value), normalized] } });
@@ -184,20 +210,21 @@ export class DataBuilder {
     }
 
     private async loadElement(db: DocumentDatabase, type: DataBuilderType, req: Request) {
+        if (this.guarded(req) && (typeof req.body?.__builder_id !== "string" || !req.body.__builder_id.trim())) {
+            throw Object.assign(new Error("Invalid record ID."), { statusCode: 400 });
+        }
         const collection = type.schema.collection!;
         const aggregation = await this.getAggregation(type, req);
-        const result = await db
-            .collection(collection)
-            .aggregate(
-                typeof type.schema.getAggregation === "function" ? await type.schema.getAggregation(aggregation, req) : aggregation,
-                collection,
-            )
-            .toArray();
+        const stages = typeof type.schema.getAggregation === "function" ? await type.schema.getAggregation(aggregation, req) : aggregation;
+        const result = await db.collection(collection).aggregate(stages, collection).toArray();
         const element = result?.[0];
         if (!element?.[type.schema.primaryKey || "_id"]) {
+            if (this.guarded(req)) throw Object.assign(new Error("Record not found."), { statusCode: 404 });
             throw new Error("Element '" + req.body.__builder_id + "' not found ...");
         }
-        return element;
+        // Tenant filters and sorting preserve the raw shape. Unknown stages require a separate baseline.
+        const transformed = stages.some((stage: object) => Object.keys(stage).some(key => !["$match", "$limit", "$skip", "$sort"].includes(key)));
+        return { element, transformed };
     }
 
     async save(db: DocumentDatabase, req: Request) {
@@ -215,16 +242,17 @@ export class DataBuilder {
             throw new Error("Missing request-data ...");
         }
 
-        const { type, structured } = await this.resolveType(req);
+        const { type, structured: scopedForm, access } = await this.resolveType(req);
+        const structured = this.guarded(req) || scopedForm;
         if (!type || !type.schema || !type.schema.fields) {
             throw new Error("Missing schema fields ...");
         }
 
-        const schemaFields = typeof type.schema.fields === "function" ? await type.schema.fields(req) : type.schema.fields;
+        const schemaFields = access?.writable ?? (typeof type.schema.fields === "function" ? await type.schema.fields(req) : type.schema.fields);
         const errors: DataBuilderErrors = {
             ...(await this.validateFields(db, type, schemaFields, req, undefined, undefined, structured)),
         };
-        if (structured) unexpectedFormFields(schemaFields, req.body.data, errors, "", type.schema.primaryKey || "_id");
+        if (structured) unexpectedFormFields(access?.readable ?? schemaFields, req.body.data, errors, "", type.schema.primaryKey || "_id");
         if (errors && Object.keys(errors).length > 0) {
             return {
                 status: "error",
@@ -275,6 +303,8 @@ export class DataBuilder {
 
         let element: any = null;
         let updateId: any = null;
+        let rawElement: any;
+        let guard: Record<string, unknown> | undefined;
         let legacyKeys: string[] = [];
         if (req.body.__builder_id === "new") {
             element = {};
@@ -288,8 +318,11 @@ export class DataBuilder {
                 created_at: new Date(),
             };
         } else {
-            element = await this.loadElement(db, type, req);
+            const loaded = await this.loadElement(db, type, req);
+            element = loaded.element;
+            if (!loaded.transformed) rawElement = element;
             updateId = element[type.schema.primaryKey || "_id"];
+            if (this.guarded(req)) guard = revisionCondition(element, req);
             if (structured) {
                 const expanded = expandFormDocument(schemaFields, element);
                 element = expanded.document;
@@ -297,8 +330,10 @@ export class DataBuilder {
             }
         }
 
-        const beforePersistence = updateId && ModelPersistence.observes(type.model)
-            ? await ModelPersistence.load(type.model!, updateId) : ModelPersistence.snapshot(element);
+        const tracked = ModelPersistence.observes(type.model);
+        // Structured expansion already cloned the raw record before applying submitted fields.
+        const beforePersistence = !updateId ? null : tracked ? await ModelPersistence.load(type.model!, updateId)
+            : structured ? rawElement : ModelPersistence.snapshot(rawElement);
         element = await this.applyFields(schemaFields, element, req.body.data, req.body.payload, undefined, structured, req);
         if (!element.__builder) {
             element.__builder = {};
@@ -306,6 +341,8 @@ export class DataBuilder {
         element.__builder.version = type.schema.version;
         element.__builder.collection = type.schema.collection;
         element.__builder.updated_at = new Date();
+        const revision = this.guarded(req) || element.__builder.revision ? randomUUID() : undefined;
+        if (revision) element.__builder.revision = revision;
 
         (req as any).dataBuilderSaveHandlerSupported = true;
         if (typeof type.schema.beforeSave === "function") {
@@ -313,9 +350,15 @@ export class DataBuilder {
         }
 
         let changedId: any = null;
-        const tracked = ModelPersistence.observes(type.model);
+        let writeStatus: { matchedCount?: number; modifiedCount?: number } | undefined;
         const persist = async (persistence: { conditions: Record<string, any> }) => {
-            const handled = type.schema.saveHandler ? await type.schema.saveHandler(element, req) : null;
+            const adapter = this.guarded(req) ? type.schema.revisionAdapter?.save : undefined;
+            if (revision) element.__builder.revision = revision;
+            const handled = adapter ? await adapter(element, req, {
+                filter: guard ? { $and: [{ ...persistence.conditions, [type.schema.primaryKey || "_id"]: updateId }, guard] } : null,
+                revision: revision!, expectedRevision: guard ? req.body.__builder_revision : undefined,
+            }) : type.schema.saveHandler ? await type.schema.saveHandler(element, req) : null;
+            if (adapter && !handled) throw new DataBuilderConflict();
             if (handled) {
                 if (!handled.id) throw new Error("DataBuilder saveHandler did not return an ID.");
                 changedId = handled.id;
@@ -323,14 +366,18 @@ export class DataBuilder {
             } else if (updateId) {
                 delete element[type.schema.primaryKey ? type.schema.primaryKey : "_id"];
 
+                const filter = {
+                    ...persistence.conditions,
+                    [this.guarded(req) ? type.schema.primaryKey || "_id" : "_id"]: type.schema.primaryKeyPlain
+                        ? updateId.toString() : await this.objectId(updateId),
+                };
                 const status = await db.collection(collection).updateOne(
-                    {
-                        ...persistence.conditions,
-                        _id: type.schema.primaryKeyPlain ? updateId.toString() : await this.objectId(updateId),
-                    },
+                    guard ? { $and: [filter, guard] } : filter,
                     formDocumentUpdate(element, legacyKeys),
                     legacyKeys.length ? { ignoreUndefined: true } : undefined,
                 );
+                if (guard && !status?.matchedCount) throw new DataBuilderConflict();
+                writeStatus = status;
                 if (tracked && !status?.matchedCount) throw Object.assign(new Error("Datensatz wurde zwischenzeitlich geändert."), { status: 409 });
                 if (status && status.matchedCount) {
                     changedId = updateId;
@@ -352,6 +399,9 @@ export class DataBuilder {
 
         };
         const activity = this.activity(type, req, db, "save", () => changedId ?? updateId, updateId ? beforePersistence : null);
+        if (guard) activity.revision = revision;
+        activity.result = () => writeStatus;
+        activity.values = () => writeStatus && !legacyKeys.length ? element : undefined;
         if (tracked) {
             await ModelPersistence.run({
                 activity,
@@ -376,6 +426,7 @@ export class DataBuilder {
 
         return {
             status: "success",
+            ...(this.guarded(req) ? { revision } : {}),
             data: {
                 _id: changedId,
                 redirect: redirect,
@@ -413,26 +464,34 @@ export class DataBuilder {
             throw new Error("Missing collection ...");
         }
 
-        let element: any = null;
-        if (req.body.__builder_id === "new") {
-            throw new Error("Cannot delete a new object ...");
-        } else {
-            element = await this.loadElement(db, type, req);
-        }
+        if (req.body.__builder_id === "new") throw new Error("Cannot delete a new object ...");
+        const { element, transformed } = await this.loadElement(db, type, req);
 
-        if (!element || !element._id) {
+        const primaryKey = this.guarded(req) ? type.schema.primaryKey || "_id" : "_id";
+        if (!element || !element[primaryKey]) {
             throw new Error("Element '" + req.body.__builder_id + "' not found ...");
         }
 
-        const activity = this.activity(type, req, db, "delete", () => element[type.schema.primaryKey || "_id"], ModelPersistence.snapshot(element));
+        const guard = this.guarded(req) ? revisionCondition(element, req) : undefined;
+        const activity = this.activity(type, req, db, "delete", () => element[type.schema.primaryKey || "_id"],
+            transformed ? undefined : ModelPersistence.snapshot(element));
         if (typeof type.schema.beforeDelete === "function") {
             await type.schema.beforeDelete(element, req);
         }
 
+        let writeStatus: { deletedCount?: number } | undefined;
+        activity.result = () => writeStatus;
         const remove = async (context: { conditions: Record<string, any> }) => {
-            if (typeof type.schema.deleteHandler === "function") await type.schema.deleteHandler(element, req);
+            const identity = { ...context.conditions, [primaryKey]: element[primaryKey] };
+            const filter = guard ? { $and: [identity, guard] } : identity;
+            if (guard && type.schema.revisionAdapter?.delete) {
+                const removed = await type.schema.revisionAdapter.delete(element, req, { filter, expectedRevision: req.body.__builder_revision });
+                if (!removed) throw new DataBuilderConflict();
+            } else if (typeof type.schema.deleteHandler === "function") await type.schema.deleteHandler(element, req);
             else {
-                const result = await db.collection(collection).deleteOne({ _id: element._id, ...context.conditions });
+                const result = await db.collection(collection).deleteOne(filter);
+                if (guard && !result.deletedCount) throw new DataBuilderConflict();
+                writeStatus = result;
                 if (ModelPersistence.observes(type.model) && !result.deletedCount) throw Object.assign(new Error("Datensatz wurde zwischenzeitlich geändert."), { status: 409 });
             }
         };
@@ -455,7 +514,7 @@ export class DataBuilder {
         return {
             status: "success",
             data: {
-                _id: element._id,
+                _id: element[primaryKey],
                 redirect: redirect,
             },
         };
@@ -473,11 +532,12 @@ export class DataBuilder {
 
         const collection = type.schema && type.schema.collection ? type.schema.collection : undefined;
         if (!collection) throw new Error("Missing schema collection ...");
-        const element = await this.loadElement(db, type, req);
+        const { element } = await this.loadElement(db, type, req);
 
         return {
             status: "success",
-            data: structured
+            ...(this.guarded(req) ? { revision: recordRevision(element) } : {}),
+            data: structured || this.guarded(req)
                 ? {
                       ...projectFormData(type.schema.fields as DataBuilderFields, expandFormDocument(type.schema.fields as DataBuilderFields, element).document),
                       [type.schema.primaryKey || "_id"]: element[type.schema.primaryKey || "_id"],
@@ -509,7 +569,7 @@ export class DataBuilder {
 
         return {
             status: "success",
-            data: structured ? projectFormData(type.schema.fields as DataBuilderFields, data) : data,
+            data: structured || this.guarded(req) ? projectFormData(type.schema.fields as DataBuilderFields, data) : data,
         };
     }
 

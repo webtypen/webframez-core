@@ -13,9 +13,11 @@ exports.DBConnection = void 0;
 // @ts-ignore
 const Config_1 = require("../Config");
 const DBDrivers_1 = require("./DBDrivers");
+const RequestTiming_1 = require("../Hooks/RequestTiming");
 class DBConnectionFacade {
     constructor() {
         this.connections = {};
+        this.pendingConnections = new Map();
     }
     getConnectionConfig(connection) {
         const dbconfig = Config_1.Config.get("database");
@@ -80,14 +82,26 @@ class DBConnectionFacade {
                 // Use cached connection
                 return this.connections[connectionName];
             }
-            // Create new connection and cache it
+            const pending = this.pendingConnections.get(connectionName);
+            if (pending)
+                return pending;
+            const opening = this.openConnection(connectionName);
+            this.pendingConnections.set(connectionName, opening);
+            try {
+                const connection = yield opening;
+                this.connections[connectionName] = connection;
+                return connection;
+            }
+            finally {
+                this.pendingConnections.delete(connectionName);
+            }
+        });
+    }
+    openConnection(connectionName) {
+        return __awaiter(this, void 0, void 0, function* () {
             const driver = this.getConnectionDriver(connectionName);
             const client = yield driver.connect();
-            this.connections[connectionName] = {
-                driver: driver,
-                client: client,
-            };
-            return this.connections[connectionName];
+            return { driver, client };
         });
     }
     runQuery(query, options) {
@@ -95,7 +109,14 @@ class DBConnectionFacade {
             const mapping = query.modelMapping;
             const model = typeof mapping === "function" ? new mapping() : mapping;
             const connection = yield this.getConnection(model === null || model === void 0 ? void 0 : model.__connection);
-            const data = yield connection.driver.handleQueryBuilder(connection.client, query);
+            const done = (0, RequestTiming_1.startTiming)("database");
+            let data;
+            try {
+                data = yield connection.driver.handleQueryBuilder(connection.client, query);
+            }
+            finally {
+                done === null || done === void 0 ? void 0 : done();
+            }
             if (options && options.raw) {
                 return data;
             }
@@ -109,7 +130,13 @@ class DBConnectionFacade {
     execute(data, connectionName, options) {
         return __awaiter(this, void 0, void 0, function* () {
             const connection = yield this.getConnection(connectionName);
-            return yield connection.driver.execute(connection.client, data, options);
+            const done = (0, RequestTiming_1.startTiming)("database");
+            try {
+                return yield connection.driver.execute(connection.client, data, options);
+            }
+            finally {
+                done === null || done === void 0 ? void 0 : done();
+            }
         });
     }
     getDriver(connectionName) {

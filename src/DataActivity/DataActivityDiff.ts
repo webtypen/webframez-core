@@ -2,12 +2,17 @@ import { createHash } from "crypto";
 import isEqual from "lodash/isEqual";
 import isPlainObject from "lodash/isPlainObject";
 import type { DataActivityChange, DataActivityTextPatch } from "./DataActivityTypes";
-import { DataActivityLimitError } from "./DataActivityLimits";
+import { DataActivityBudget, DataActivityLimitError } from "./DataActivityLimits";
 
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 
 /** Bounded Myers diff. Large rewrites fall back to one trimmed replacement. */
 export function createDataActivityTextPatch(before: string, after: string): DataActivityTextPatch {
+    return textPatch(before, after, { remaining: 65536 });
+}
+
+/** Bound search work across the entire event. A trimmed single edit is still reversible. */
+function textPatch(before: string, after: string, work: { remaining: number }): DataActivityTextPatch {
     const originalA = Array.from(before), originalB = Array.from(after);
     let start = 0, end = 0;
     while (start < originalA.length && start < originalB.length && originalA[start] === originalB[start]) start++;
@@ -15,19 +20,25 @@ export function createDataActivityTextPatch(before: string, after: string): Data
         && originalA[originalA.length - end - 1] === originalB[originalB.length - end - 1]) end++;
     const offsetBase = originalA.slice(0, start).join("").length;
     const a = originalA.slice(start, originalA.length - end), b = originalB.slice(start, originalB.length - end);
-    const alphabet = new Set(a);
-    const canShareText = !a.length || !b.length || b.some(character => alphabet.has(character));
+    const alphabet = work.remaining > 0 ? new Set(a) : undefined;
+    const canShareText = alphabet && a.length && b.length && b.some(character => alphabet.has(character));
     const trace: Map<number, number>[] = [];
     let frontier = new Map<number, number>([[1, 0]]);
     let steps: { kind: "equal" | "remove" | "add"; value: string }[] | undefined;
     search: for (let distance = 0; canShareText && distance <= Math.min(a.length + b.length, 256); distance++) {
+        // Each layer copies the previous frontier and visits distance + 1 diagonals.
+        work.remaining -= frontier.size + distance + 1;
+        if (work.remaining < 0) break;
         trace.push(new Map(frontier));
         for (let diagonal = -distance; diagonal <= distance; diagonal += 2) {
             let x = diagonal === -distance || (diagonal !== distance &&
                 (frontier.get(diagonal - 1) ?? -1) < (frontier.get(diagonal + 1) ?? -1))
                 ? frontier.get(diagonal + 1) ?? 0 : (frontier.get(diagonal - 1) ?? 0) + 1;
             let y = x - diagonal;
-            while (x < a.length && y < b.length && a[x] === b[y]) { x++; y++; }
+            while (x < a.length && y < b.length && a[x] === b[y]) {
+                if (--work.remaining < 0) break search;
+                x++; y++;
+            }
             frontier.set(diagonal, x);
             if (x < a.length || y < b.length) continue;
             steps = [];
@@ -76,7 +87,20 @@ export function applyDataActivityTextPatch(value: string, patch: DataActivityTex
     return result;
 }
 
-export function dataActivityChanges(before: any, after: any, threshold: number, maxChanges = 100, maxTextDiffLength = 16 * 1024): DataActivityChange[] {
+export class DataActivityEventLimitError extends DataActivityLimitError {}
+
+export function dataActivityChanges(before: any, after: any, threshold: number, maxChanges = 100, maxTextDiffLength = 16 * 1024,
+    maxEventBytes = 64 * 1024): DataActivityChange[] {
+    const work = { remaining: 65536 };
+    const budget = new DataActivityBudget(maxEventBytes);
+    const add = (change: DataActivityChange) => {
+        try { budget.check(change); }
+        catch (error) {
+            if (!(error instanceof DataActivityLimitError)) throw error;
+            throw new DataActivityEventLimitError("Activity payload limit.");
+        }
+        changes.push(change);
+    };
     const changes: DataActivityChange[] = [];
     const visit = (left: any, right: any, path: (string | number)[], hasLeft = true, hasRight = true) => {
         if (hasLeft && hasRight && isEqual(left, right)) return;
@@ -88,9 +112,9 @@ export function dataActivityChanges(before: any, after: any, threshold: number, 
             }
         } else if (typeof left === "string" && typeof right === "string" && Math.max(left.length, right.length) >= threshold
             && Math.max(left.length, right.length) <= maxTextDiffLength) {
-            changes.push({ path, kind: "text", patch: createDataActivityTextPatch(left, right) });
+            add({ path, kind: "text", patch: textPatch(left, right, work) });
         } else {
-            changes.push({ path, kind: !hasLeft ? "add" : !hasRight ? "remove" : "replace",
+            add({ path, kind: !hasLeft ? "add" : !hasRight ? "remove" : "replace",
                 ...(hasLeft ? { before: left } : {}), ...(hasRight ? { after: right } : {}) });
         }
     };

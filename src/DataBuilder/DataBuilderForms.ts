@@ -62,11 +62,19 @@ export class DataBuilderForms {
         return this;
     }
 
-    async resolve(type: DataBuilderType, req: Request): Promise<ResolvedDataBuilderForm> {
+    async resolve(type: DataBuilderType, req: Request, restrict = false): Promise<ResolvedDataBuilderForm> {
         const definition = this.forms.get(type.key);
         if (!definition) {
             const forms = typeof type.forms === "function" ? await type.forms(req) : type.forms;
-            return { type: { ...type, dataActivity: forms?.main?.dataActivity ?? type.dataActivity }, structured: false };
+            const resolved = { ...type, dataActivity: forms?.main?.dataActivity ?? type.dataActivity };
+            if (restrict) {
+                const fields = typeof type.schema.fields === "function" ? await type.schema.fields(req) : type.schema.fields;
+                const main = forms?.main;
+                const layout = typeof main?.fields === "function" ? await main.fields(req) : main?.fields;
+                resolved.schema = { ...type.schema, fields: layout ? formSchema(fields, layout, true) : fields };
+                resolved.forms = main && layout ? { main: { ...main, fields: layout } } : forms;
+            }
+            return { type: resolved, structured: false };
         }
 
         const fields = typeof type.schema.fields === "function" ? await type.schema.fields(req) : type.schema.fields;
@@ -79,7 +87,7 @@ export class DataBuilderForms {
             type: {
                 ...type,
                 dataActivity: form?.dataActivity ?? options.dataActivity ?? type.dataActivity,
-                schema: { ...type.schema, fields: formSchema(fields, layout) },
+                schema: { ...type.schema, fields: formSchema(fields, layout, restrict) },
                 forms: { main: { ...options, fields: layout } },
             },
         };

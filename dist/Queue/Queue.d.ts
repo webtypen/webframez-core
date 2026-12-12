@@ -4,7 +4,8 @@
 export declare class Queue {
     private static timer;
     private static running;
-    private static controllers;
+    private static controller;
+    private static readonly polls;
     private static worker;
     private static collection;
     static enqueue(jobclass: string, props?: Record<string, any>): Promise<any>;
@@ -21,5 +22,6 @@ export declare class Queue {
             drain?: boolean | undefined;
         }) => Promise<void>;
     };
+    private static recoverExpiredJobs;
     static runOnce(jobclasses: string[], signal?: AbortSignal): Promise<void>;
 }

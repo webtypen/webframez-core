@@ -22,8 +22,9 @@ function hasOne(modelGetter, foreignKey, localKey, queryFunction) {
     return function (target, propertyKey, v2) {
         Object.defineProperty(target, propertyKey, {
             value: function (options) {
+                var _a;
                 return __awaiter(this, void 0, void 0, function* () {
-                    if ((!options || !options.force) && this.__dependencies && this.__dependencies[propertyKey] !== undefined) {
+                    if (!(options === null || options === void 0 ? void 0 : options.query) && !(options === null || options === void 0 ? void 0 : options.force) && ((_a = this.__dependencies) === null || _a === void 0 ? void 0 : _a[propertyKey]) !== undefined) {
                         return this.__dependencies[propertyKey];
                     }
                     const model = modelGetter();
@@ -54,8 +55,9 @@ function hasMany(modelGetter, foreignKey, localKey, queryFunction) {
     return function (target, propertyKey) {
         Object.defineProperty(target, propertyKey, {
             value: function (options) {
+                var _a;
                 return __awaiter(this, void 0, void 0, function* () {
-                    if ((!options || !options.force) && this.__dependencies && this.__dependencies[propertyKey] !== undefined) {
+                    if (!(options === null || options === void 0 ? void 0 : options.query) && !(options === null || options === void 0 ? void 0 : options.force) && ((_a = this.__dependencies) === null || _a === void 0 ? void 0 : _a[propertyKey]) !== undefined) {
                         return this.__dependencies[propertyKey];
                     }
                     const model = modelGetter();
@@ -86,8 +88,9 @@ function hasManyArray(modelGetter, localArrayKey, foreignKey, queryFunction) {
     return function (target, propertyKey) {
         Object.defineProperty(target, propertyKey, {
             value: function (options) {
+                var _a;
                 return __awaiter(this, void 0, void 0, function* () {
-                    if ((!options || !options.force) && this.__dependencies && this.__dependencies[propertyKey] !== undefined) {
+                    if (!(options === null || options === void 0 ? void 0 : options.query) && !(options === null || options === void 0 ? void 0 : options.force) && ((_a = this.__dependencies) === null || _a === void 0 ? void 0 : _a[propertyKey]) !== undefined) {
                         return this.__dependencies[propertyKey];
                     }
                     const model = modelGetter();
@@ -114,6 +117,9 @@ function hasManyArray(modelGetter, localArrayKey, foreignKey, queryFunction) {
     };
 }
 exports.hasManyArray = hasManyArray;
+function hasPrimaryKey(value) {
+    return value === 0 || Boolean(value);
+}
 class Model {
     constructor() {
         this.__primaryKey = "_id";
@@ -346,8 +352,9 @@ class Model {
             }
             let status = null;
             yield DataActivity_1.DataActivity.track({ model: this, action: "save",
-                id: () => { var _a; return (_a = this[this.__primaryKey]) !== null && _a !== void 0 ? _a : status === null || status === void 0 ? void 0 : status.insertedId; } }, () => __awaiter(this, void 0, void 0, function* () {
-                if (this[this.__primaryKey] !== undefined && this[this.__primaryKey]) {
+                id: () => { var _a; return (_a = this[this.__primaryKey]) !== null && _a !== void 0 ? _a : status === null || status === void 0 ? void 0 : status.insertedId; }, result: () => status,
+                values: () => this.getModelData() }, () => __awaiter(this, void 0, void 0, function* () {
+                if (hasPrimaryKey(this[this.__primaryKey])) {
                     // Update
                     status = yield DBConnection_1.DBConnection.execute({
                         type: "updateOne",
@@ -393,11 +400,12 @@ class Model {
                 }));
                 return;
             }
-            if (!this[this.__primaryKey]) {
+            if (!hasPrimaryKey(this[this.__primaryKey])) {
                 throw new Error("Missing primary-key-value for update ...");
             }
-            yield DataActivity_1.DataActivity.track({ model: this, action: "save" }, () => __awaiter(this, void 0, void 0, function* () {
-                yield DBConnection_1.DBConnection.execute({
+            let status;
+            yield DataActivity_1.DataActivity.track({ model: this, action: "save", values: () => updateData, result: () => status }, () => __awaiter(this, void 0, void 0, function* () {
+                status = yield DBConnection_1.DBConnection.execute({
                     type: "updateOne",
                     table: this.__table,
                     primaryKey: this.__primaryKey,
@@ -426,7 +434,7 @@ class Model {
                 this.__is_deleted = true;
                 return true;
             }
-            if (!this[this.__primaryKey]) {
+            if (!hasPrimaryKey(this[this.__primaryKey])) {
                 return false;
             }
             return DataActivity_1.DataActivity.track({ model: this, action: "delete" }, () => __awaiter(this, void 0, void 0, function* () {

@@ -105,6 +105,7 @@ export class AuthScope extends WebAuth {
     private readonly model: typeof Model;
     private readonly memberships = new Map<string, AuthMembership>();
     private readonly contexts = new WeakSet<AuthContext>();
+    private readonly boundRequests = new WeakMap<Request, AuthContext>();
     private authPaths = { basePath: "/api/auth", loginPath: "/api/auth/login" };
     private readonly sessionUsers: WeakMap<AuthSession, Model>;
     private readonly fields: { identifier: string; password: string; active: string | false; primaryKey: string };
@@ -258,18 +259,28 @@ export class AuthScope extends WebAuth {
         if (this.modelOptions.afterLogout) await this.modelOptions.afterLogout(req, auth.user, this);
     }
 
-    /** Explicit Authorization credentials require no cookie CSRF and are never read from query parameters. */
-    async resolveBearer<TUser extends Model = Model>(req: Request, res?: Response): Promise<AuthContext<TUser> | null> {
-        if (this.modelOptions.transport !== "bearer") throw new Error("Bearer transport is not enabled for this auth scope.");
-        res?.header("Cache-Control", "no-store");
+    /**
+     * Revalidate a server-held connection binding on a fresh request per operation.
+     * Never accept a session ID from a client. Only explicit user activity touches idle time.
+     */
+    async resolveBoundSession<TUser extends Model = Model>(
+        req: Request,
+        sessionId: string,
+        options: { active?: boolean } = {},
+    ): Promise<AuthContext<TUser> | null> {
+        this.boundRequests.delete(req);
         Object.defineProperty(req, "auth", { value: null, writable: true, configurable: true, enumerable: false });
-        const header = authHeader(req, "authorization");
-        const token = /^Bearer ([A-Za-z0-9_-]{1,128}\.[A-Za-z0-9_-]{43})$/i.exec(header)?.[1];
-        if (!token) return null;
-        const session = await this.sessions.authenticate(token);
-        const user = session && this.sessionUsers.get(session);
-        if (!session || !user) return null;
-        if (this.modelOptions.trackActivity !== false) await this.sessions.touch(session);
+        const session = await this.sessions.inspect(sessionId);
+        if (!session) return null;
+        const auth = await this.attachContext<TUser>(req, session, options.active === true);
+        if (auth) this.boundRequests.set(req, auth);
+        return auth;
+    }
+
+    private async attachContext<TUser extends Model>(req: Request, session: AuthSession, active: boolean): Promise<AuthContext<TUser> | null> {
+        const user = this.sessionUsers.get(session);
+        if (!user) return null;
+        if (active) await this.sessions.touch(session);
         const auth = { user, session };
         this.contexts.add(auth);
         if (this.modelOptions.onAuthenticate) await this.modelOptions.onAuthenticate(auth, req);
@@ -277,21 +288,29 @@ export class AuthScope extends WebAuth {
         return auth as AuthContext<TUser>;
     }
 
+    /** Explicit Authorization credentials require no cookie CSRF and are never read from query parameters. */
+    async resolveBearer<TUser extends Model = Model>(req: Request, res?: Response): Promise<AuthContext<TUser> | null> {
+        if (this.modelOptions.transport !== "bearer") throw new Error("Bearer transport is not enabled for this auth scope.");
+        res?.header("Cache-Control", "no-store");
+        const bound = this.boundRequests.get(req);
+        if (bound && req.auth === bound) return bound as AuthContext<TUser>;
+        Object.defineProperty(req, "auth", { value: null, writable: true, configurable: true, enumerable: false });
+        const header = authHeader(req, "authorization");
+        const token = /^Bearer ([A-Za-z0-9_-]{1,128}\.[A-Za-z0-9_-]{43})$/i.exec(header)?.[1];
+        if (!token) return null;
+        const session = await this.sessions.authenticate(token);
+        return session ? this.attachContext<TUser>(req, session, this.modelOptions.trackActivity !== false) : null;
+    }
+
     /** Resolve a fresh validated session and its model; never trusts a client-supplied req.auth. */
     async resolve<TUser extends Model = Model>(req: Request, res?: Response): Promise<AuthContext<TUser> | null> {
         if (this.modelOptions.transport === "bearer") return this.resolveBearer<TUser>(req, res);
         res?.header("Cache-Control", "no-store");
+        const bound = this.boundRequests.get(req);
+        if (bound && req.auth === bound) return bound as AuthContext<TUser>;
         Object.defineProperty(req, "auth", { value: null, writable: true, configurable: true, enumerable: false });
         const session = await super.authenticate(req) || (res ? await super.resume(req, res) : null);
-        if (!session) return null;
-        const user = this.sessionUsers.get(session);
-        if (!user) return null;
-        if (this.modelOptions.trackActivity !== false) await this.sessions.touch(session);
-        const auth = { user, session };
-        this.contexts.add(auth);
-        if (this.modelOptions.onAuthenticate) await this.modelOptions.onAuthenticate(auth, req);
-        req.auth = auth;
-        return auth as AuthContext<TUser>;
+        return session ? this.attachContext<TUser>(req, session, this.modelOptions.trackActivity !== false) : null;
     }
 
     /** For integrations whose authenticated User was established by another trusted transport. */

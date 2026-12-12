@@ -116,17 +116,8 @@ class Response {
             this.header("Content-Disposition", (options && options.contentDisposition ? options.contentDisposition : "attachment") +
                 ";filename=" +
                 (filename ? filename : "export.csv"));
-            let str = "";
-            if (content && typeof content === "string") {
-                str = content;
-            }
-            else if (content && Array.isArray(content) && content.length > 0) {
-                for (let row of content) {
-                    str +=
-                        (str.trim() !== "" ? (options && options.eol ? options.eol : "\n") : "") +
-                            row.join(options && options.seperator ? options.seperator : ";");
-                }
-            }
+            const separator = (options === null || options === void 0 ? void 0 : options.seperator) || ";";
+            const str = Array.isArray(content) ? content.map((row) => row.join(separator)).join((options === null || options === void 0 ? void 0 : options.eol) || "\n") : content || "";
             return this.send((options && options.skipUtf8BOM ? "" : "\uFEFF") + str);
         });
     }

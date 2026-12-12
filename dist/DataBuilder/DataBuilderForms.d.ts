@@ -13,5 +13,5 @@ export declare class DataBuilderForms {
     get(key: string): DataBuilderType | null;
     register(type: DataBuilderType): void;
     registerModel(key: string, model: any): this;
-    resolve(type: DataBuilderType, req: Request): Promise<ResolvedDataBuilderForm>;
+    resolve(type: DataBuilderType, req: Request, restrict?: boolean): Promise<ResolvedDataBuilderForm>;
 }

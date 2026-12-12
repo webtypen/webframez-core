@@ -68,6 +68,7 @@ export declare class AuthScope extends WebAuth {
     private readonly model;
     private readonly memberships;
     private readonly contexts;
+    private readonly boundRequests;
     private authPaths;
     private readonly sessionUsers;
     private readonly fields;
@@ -94,6 +95,14 @@ export declare class AuthScope extends WebAuth {
         session: AuthSession;
     }>;
     logoutBearer(req: Request): Promise<void>;
+    /**
+     * Revalidate a server-held connection binding on a fresh request per operation.
+     * Never accept a session ID from a client. Only explicit user activity touches idle time.
+     */
+    resolveBoundSession<TUser extends Model = Model>(req: Request, sessionId: string, options?: {
+        active?: boolean;
+    }): Promise<AuthContext<TUser> | null>;
+    private attachContext;
     /** Explicit Authorization credentials require no cookie CSRF and are never read from query parameters. */
     resolveBearer<TUser extends Model = Model>(req: Request, res?: Response): Promise<AuthContext<TUser> | null>;
     /** Resolve a fresh validated session and its model; never trusts a client-supplied req.auth. */

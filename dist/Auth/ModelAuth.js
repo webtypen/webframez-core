@@ -100,6 +100,7 @@ class AuthScope extends WebAuth_1.WebAuth {
         this.modelOptions = modelOptions;
         this.memberships = new Map();
         this.contexts = new WeakSet();
+        this.boundRequests = new WeakMap();
         this.authPaths = { basePath: "/api/auth", loginPath: "/api/auth/login" };
         for (const [name, options] of Object.entries(modelOptions.memberships || {})) {
             if (!/^[A-Za-z0-9_-]+$/.test(name))
@@ -260,23 +261,29 @@ class AuthScope extends WebAuth_1.WebAuth {
                 yield this.modelOptions.afterLogout(req, auth.user, this);
         });
     }
-    /** Explicit Authorization credentials require no cookie CSRF and are never read from query parameters. */
-    resolveBearer(req, res) {
-        var _a;
+    /**
+     * Revalidate a server-held connection binding on a fresh request per operation.
+     * Never accept a session ID from a client. Only explicit user activity touches idle time.
+     */
+    resolveBoundSession(req, sessionId, options = {}) {
         return __awaiter(this, void 0, void 0, function* () {
-            if (this.modelOptions.transport !== "bearer")
-                throw new Error("Bearer transport is not enabled for this auth scope.");
-            res === null || res === void 0 ? void 0 : res.header("Cache-Control", "no-store");
+            this.boundRequests.delete(req);
             Object.defineProperty(req, "auth", { value: null, writable: true, configurable: true, enumerable: false });
-            const header = (0, AuthSecurity_1.authHeader)(req, "authorization");
-            const token = (_a = /^Bearer ([A-Za-z0-9_-]{1,128}\.[A-Za-z0-9_-]{43})$/i.exec(header)) === null || _a === void 0 ? void 0 : _a[1];
-            if (!token)
+            const session = yield this.sessions.inspect(sessionId);
+            if (!session)
                 return null;
-            const session = yield this.sessions.authenticate(token);
-            const user = session && this.sessionUsers.get(session);
-            if (!session || !user)
+            const auth = yield this.attachContext(req, session, options.active === true);
+            if (auth)
+                this.boundRequests.set(req, auth);
+            return auth;
+        });
+    }
+    attachContext(req, session, active) {
+        return __awaiter(this, void 0, void 0, function* () {
+            const user = this.sessionUsers.get(session);
+            if (!user)
                 return null;
-            if (this.modelOptions.trackActivity !== false)
+            if (active)
                 yield this.sessions.touch(session);
             const auth = { user, session };
             this.contexts.add(auth);
@@ -284,6 +291,25 @@ class AuthScope extends WebAuth_1.WebAuth {
                 yield this.modelOptions.onAuthenticate(auth, req);
             req.auth = auth;
             return auth;
+        });
+    }
+    /** Explicit Authorization credentials require no cookie CSRF and are never read from query parameters. */
+    resolveBearer(req, res) {
+        var _a;
+        return __awaiter(this, void 0, void 0, function* () {
+            if (this.modelOptions.transport !== "bearer")
+                throw new Error("Bearer transport is not enabled for this auth scope.");
+            res === null || res === void 0 ? void 0 : res.header("Cache-Control", "no-store");
+            const bound = this.boundRequests.get(req);
+            if (bound && req.auth === bound)
+                return bound;
+            Object.defineProperty(req, "auth", { value: null, writable: true, configurable: true, enumerable: false });
+            const header = (0, AuthSecurity_1.authHeader)(req, "authorization");
+            const token = (_a = /^Bearer ([A-Za-z0-9_-]{1,128}\.[A-Za-z0-9_-]{43})$/i.exec(header)) === null || _a === void 0 ? void 0 : _a[1];
+            if (!token)
+                return null;
+            const session = yield this.sessions.authenticate(token);
+            return session ? this.attachContext(req, session, this.modelOptions.trackActivity !== false) : null;
         });
     }
     /** Resolve a fresh validated session and its model; never trusts a client-supplied req.auth. */
@@ -296,21 +322,12 @@ class AuthScope extends WebAuth_1.WebAuth {
             if (this.modelOptions.transport === "bearer")
                 return this.resolveBearer(req, res);
             res === null || res === void 0 ? void 0 : res.header("Cache-Control", "no-store");
+            const bound = this.boundRequests.get(req);
+            if (bound && req.auth === bound)
+                return bound;
             Object.defineProperty(req, "auth", { value: null, writable: true, configurable: true, enumerable: false });
             const session = (yield _super.authenticate.call(this, req)) || (res ? yield _super.resume.call(this, req, res) : null);
-            if (!session)
-                return null;
-            const user = this.sessionUsers.get(session);
-            if (!user)
-                return null;
-            if (this.modelOptions.trackActivity !== false)
-                yield this.sessions.touch(session);
-            const auth = { user, session };
-            this.contexts.add(auth);
-            if (this.modelOptions.onAuthenticate)
-                yield this.modelOptions.onAuthenticate(auth, req);
-            req.auth = auth;
-            return auth;
+            return session ? this.attachContext(req, session, this.modelOptions.trackActivity !== false) : null;
         });
     }
     /** For integrations whose authenticated User was established by another trusted transport. */

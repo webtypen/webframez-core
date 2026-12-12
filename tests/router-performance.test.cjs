@@ -52,6 +52,26 @@ test("registered patterns compile once while preserving domain, optional and wil
     }
 });
 
+test("cached route captures follow path order and keep missing parameter defaults", () => {
+    Router.init({ basename: "", routesFunction() {
+        Route.get("/files/*/:id", () => "file");
+        Route.get("/archives/:year/**/:id", () => "archive");
+        Route.get("/items/:id/:tab?", () => "item");
+        Route.get("/asset-*/:id", () => "asset");
+    } });
+
+    for (const id of ["42", "8"]) {
+        const req = request(`/files/reports/2025/${id}`);
+        assert.deepEqual(Router.dissolve(req).params, { splat: "reports/2025", id });
+        assert.deepEqual(req.params, { splat: "reports/2025", id });
+        assert.deepEqual(Router.dissolve(request(`/files/${id}`)).params, { splat: "", id });
+        assert.deepEqual(Router.dissolve(request(`/archives/2025/a/b/${id}`)).params, { year: "2025", wildcard: "a/b", id });
+        assert.deepEqual(Router.dissolve(request(`/items/${id}/details`)).params, { id, tab: "details" });
+        assert.deepEqual(Router.dissolve(request(`/items/${id}`)).params, { id, tab: null });
+        assert.deepEqual(Router.dissolve(request(`/asset-icon/${id}`)).params, { splat: "icon", id });
+    }
+});
+
 test("hooks without listeners skip payload normalization and retain awaited listener snapshots", async () => {
     WebframezHooks.clear();
     assert.equal(WebframezHooks.hasListeners("http.request.start"), false);

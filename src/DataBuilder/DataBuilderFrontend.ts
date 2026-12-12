@@ -26,6 +26,10 @@ export async function fieldsForFrontend(
 
 export async function typeForFrontend(type: any, req: Request, structured = false) {
     const { model: _model, dataActivity: _activity, ...publicType } = type;
+    if (publicType.schema?.revisionAdapter) {
+        const { revisionAdapter: _adapter, ...schema } = publicType.schema;
+        publicType.schema = schema;
+    }
     type = publicType;
     const newData: any = {};
     if (structured) {

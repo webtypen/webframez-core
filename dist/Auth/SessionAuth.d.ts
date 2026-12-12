@@ -1,4 +1,13 @@
 import type { DatabaseIdAdapter, DocumentDatabase } from "../Database/DatabaseAdapter";
+export type AuthRevocation = {
+    scope: string;
+    issuer: string;
+    audience: string;
+    environment?: string | null;
+    sessionId?: string;
+    subject?: string;
+};
+type RevocationListener = (event: AuthRevocation) => void | Promise<void>;
 export type AuthSession = {
     id: string;
     subject: string;
@@ -55,11 +64,15 @@ export type SessionAuthOptions = {
 /** Revocable, hashed, independently addressable device sessions. Legacy UserAuth is unaffected. */
 export declare class SessionAuth {
     private readonly options;
+    private static readonly revocationListeners;
     private readonly scope;
     private readonly accessSeconds;
     private readonly sessionSeconds;
     private readonly idleSeconds;
     constructor(options: SessionAuthOptions);
+    /** Process-local post-commit events. Subscribe once per server and remove on shutdown. */
+    static onRevoke(listener: RevocationListener): () => void;
+    private revoked;
     private ids;
     private sessionId;
     private rows;
@@ -90,3 +103,4 @@ export declare class SessionAuth {
     /** Run periodically; authorization checks never depend on cleanup scheduling. */
     cleanup(): Promise<void>;
 }
+export {};

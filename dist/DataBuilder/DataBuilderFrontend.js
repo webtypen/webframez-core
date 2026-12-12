@@ -38,8 +38,13 @@ function fieldsForFrontend(fields, payload, childrenForFrontend = fieldsForFront
 }
 exports.fieldsForFrontend = fieldsForFrontend;
 function typeForFrontend(type, req, structured = false) {
+    var _a;
     return __awaiter(this, void 0, void 0, function* () {
         const { model: _model, dataActivity: _activity } = type, publicType = __rest(type, ["model", "dataActivity"]);
+        if ((_a = publicType.schema) === null || _a === void 0 ? void 0 : _a.revisionAdapter) {
+            const _b = publicType.schema, { revisionAdapter: _adapter } = _b, schema = __rest(_b, ["revisionAdapter"]);
+            publicType.schema = schema;
+        }
         type = publicType;
         const newData = {};
         if (structured) {

@@ -3,6 +3,11 @@ import { Request } from "../Router/Request";
 import { Response } from "../Router/Response";
 import { Notification } from "./Notification";
 import { NotificationTargetContext } from "./NotificationService";
+/** Reuse the authorized HTTP actions and payloads, with no administrative operations on inbox transports. */
+export declare function dispatchNotifications(req: Request, controller?: BaseNotificationsController): Promise<{
+    statusCode: number;
+    body: any;
+}>;
 export declare class BaseNotificationsController extends Controller {
     endpoint(req: Request, res: Response): Promise<any>;
     private getActionName;

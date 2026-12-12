@@ -348,6 +348,54 @@ Also available:
 - `stream(req, filepath, filename, mimeType)`
 - `registerEvent("after", fn)`
 
+## Request lifetime and read caching
+
+`req.signal` aborts when the HTTP client disconnects early. Pass it to cancellable
+I/O. A normal completed upload does not abort page work. `req.memo(key, load)`
+shares a promise and its result within that request only. Failed reads are evicted.
+Use distinct keys for different tenants, filters and projections. After a write
+call `req.forget(key)` or `req.forget()` to discard all memoized reads.
+
+```ts
+const read = () => req.memo("products:visible", () =>
+    Product.where("visible", "=", true).get()
+);
+const [first, second] = await Promise.all([read(), read()]);
+```
+
+`PublicDataCache` is an explicit process-local cache for immutable public data.
+It uses a maximum entry count (default 128), a positive TTL in milliseconds and
+least-recently-used eviction. Keep private responses, sessions and mutable model
+instances out of this cache. Include every public variant in the key.
+
+```ts
+const catalog = new PublicDataCache(100);
+const key = JSON.stringify([siteId, language]);
+const tag = "catalog:" + siteId;
+const rows = await catalog.get(key, { ttlMs: 30_000, tags: [tag] }, loadPublicRows);
+
+// After a committed change, invalidate all affected languages.
+catalog.invalidateTag(tag);
+```
+
+`delete(key)` and `clear()` are also available. Invalidating an in-flight load
+prevents its result from repopulating the cache. Applications with several
+processes must propagate invalidation to each process or rely on expiration.
+
+Existing `WebframezHooks` subscribers for `http.request.end` and `http.request.error`
+receive `webframez.request.duration_ms`, `webframez.route.match_ms`,
+`webframez.middleware.duration_ms`, `webframez.database.duration_ms` and
+`webframez.database.query_count`. Database time sums driver calls through
+`DBConnection.runQuery` and `execute`. Parallel operations can overlap. Direct
+driver access is outside this measurement.
+
+The router indexes prefix candidates while preserving registration order.
+Accessing a mutable route store such as `Router.routesGET` switches that method
+to live traversal until the next `Router.init`. Prefer the `Route` facade.
+`Queue.stop()` stops the default worker. Each independent pool returned by
+`Queue.createWorker()` has its own `stop()` and shares one lease recovery
+operation across available slots per poll.
+
 ## ApiScopes and ApiFunctions
 
 ApiScopes group callable ApiFunctions and can automatically expose them as normal HTTP routes. MCP exposure is intentionally not implemented in core; install `@webtypen/webframez-ai` and use `APIFunctionsMCPServer` when ApiFunctions should be exposed as MCP tools.
@@ -1112,3 +1160,26 @@ external writes or make arbitrary handlers resumable.
 WSM state files advertise `queue.handoff.v1`, `concurrency`, `active_count`,
 `active_jobs` and `handoffs_completed` (count for this process). Keep WSM as the
 only supervisor; configure at least two queue replicas for rolling availability.
+
+### Optional Suite realtime integration
+
+Core supports authenticated, revocable [server connections](docs/authentication.md#revocable-server-connections)
+and [revisioned DataBuilder forms](docs/databuilder.md#optional-revisioned-data-entry).
+These APIs do not open a WebSocket or change existing routes on their own.
+
+Use `dispatchNotifications(req, controller?)` with a fresh authorized request
+for inbox actions. It returns the existing `{ statusCode, body }` response for
+list, counts, details, mark-one-read, mark-all-read and mark-all-viewed.
+The controller checks target ownership on every action and preserves the
+configured target resolver, match filters and serializer. Select the target
+from the authorized project context.
+
+Register `NotificationService.onChange(listener)` in both web and queue
+processes and call its unsubscribe function at shutdown. The server-side
+listener receives `kind`, `target`, `target_id` and, where available,
+`notification`, `targetModel` and `request`. Resolve the recipient and project
+from trusted data and publish only an invalidation. Re-fetch the authorized
+inbox for each subscriber. Queue jobs can run without a request. For delayed
+notifications reconcile when `notification.show_at` is reached, since the
+creation event occurs at persistence time. The listener runs after writes
+and failures are reported without repeating the committed operation.

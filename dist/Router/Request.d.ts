@@ -1,6 +1,9 @@
 /// <reference types="node" />
+/// <reference types="node" />
 import type { AuthContext } from "../Auth/ModelAuth";
-import { IncomingMessage } from "http";
+import { IncomingMessage, ServerResponse } from "http";
+/** IncomingMessage.close can indicate a completed upload. Only premature response close cancels work. */
+export declare function bindRequestSignal(request: Request, response: ServerResponse): void;
 export declare class Request {
     [key: string]: any;
     auth?: AuthContext | null;
@@ -19,6 +22,10 @@ export declare class Request {
     socket: any;
     message: IncomingMessage | null;
     skipOptionsForward: boolean;
+    get signal(): AbortSignal;
+    /** Share an in-flight read and its result only within this request. */
+    memo<T>(key: string, load: () => T | Promise<T>): Promise<T>;
+    forget(key?: string): void;
     /**
      * Prevent the options request from getting an automatic 200 status code
      * @param status

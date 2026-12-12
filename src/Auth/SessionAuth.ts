@@ -1,7 +1,19 @@
 import { createHmac } from "crypto";
 import { DBConnection } from "../Database/DBConnection";
 import type { DatabaseId, DatabaseIdAdapter, DocumentDatabase } from "../Database/DatabaseAdapter";
+import { ErrorHandler } from "../ErrorHandling/ErrorHandler";
 import { authLifetime, authText, hashAuthToken, randomAuthToken } from "./AuthSecurity";
+
+export type AuthRevocation = {
+    scope: string;
+    issuer: string;
+    audience: string;
+    environment?: string | null;
+    sessionId?: string;
+    subject?: string;
+};
+
+type RevocationListener = (event: AuthRevocation) => void | Promise<void>;
 
 export type AuthSession = {
     id: string;
@@ -76,6 +88,7 @@ function tokenSessionId(token: unknown): string | null {
 
 /** Revocable, hashed, independently addressable device sessions. Legacy UserAuth is unaffected. */
 export class SessionAuth {
+    private static readonly revocationListeners = new Set<RevocationListener>();
     private readonly scope: { issuer: string; audience: string; scope: string; environment?: string | null };
     private readonly accessSeconds: number;
     private readonly sessionSeconds: number;
@@ -92,6 +105,24 @@ export class SessionAuth {
             throw new Error("Parent session reuse requires a strong server secret.");
         }
         if (typeof options.isSessionAllowed !== "function") throw new Error("SessionAuth requires isSessionAllowed.");
+    }
+
+    /** Process-local post-commit events. Subscribe once per server and remove on shutdown. */
+    static onRevoke(listener: RevocationListener): () => void {
+        this.revocationListeners.add(listener);
+        return () => { this.revocationListeners.delete(listener); };
+    }
+
+    private async revoked(identity: { sessionId: string } | { subject: string }) {
+        if (!SessionAuth.revocationListeners.size) return;
+        const event = Object.freeze({ ...this.scope, ...identity });
+        await Promise.all(Array.from(SessionAuth.revocationListeners, async listener => {
+            try {
+                await listener(event);
+            } catch (error) {
+                await ErrorHandler.report(error, { scope: "process", source: "auth.onRevoke" });
+            }
+        }));
     }
 
     private ids(): DatabaseIdAdapter {
@@ -267,7 +298,8 @@ export class SessionAuth {
                 usedRefreshHashes: [...row.usedRefreshHashes, hash] } }, { returnDocument: "after" });
         if (!next) {
             // Also detect simultaneous replay that lost the compare-and-swap.
-            await rows.updateOne({ _id: this.sessionId(id), ...this.scope, usedRefreshHashes: hash, revokedAt: null }, { $set: { revokedAt: Date.now() } });
+            const result = await rows.updateOne({ _id: row._id, ...this.scope, usedRefreshHashes: hash, revokedAt: null }, { $set: { revokedAt: Date.now() } });
+            if (result.matchedCount) await this.revoked({ sessionId: String(row._id) });
             return null;
         }
         return this.pair(next, access, refresh);
@@ -316,12 +348,17 @@ export class SessionAuth {
 
     async revoke(sessionId: string): Promise<void> {
         authText(sessionId, "session ID");
-        await (await this.rows()).updateOne({ _id: this.sessionId(sessionId), ...this.scope, revokedAt: null }, { $set: { revokedAt: Date.now() } });
+        const id = this.sessionId(sessionId);
+        if (id === null) return;
+        const result = await (await this.rows()).updateOne({ _id: id, ...this.scope, revokedAt: null }, { $set: { revokedAt: Date.now() } });
+        if (result.matchedCount) await this.revoked({ sessionId: String(id) });
     }
 
     async revokeAll(subject: string): Promise<void> {
         authText(subject, "subject");
-        await (await this.rows()).updateMany({ _subject: this.ids().create(subject), ...this.scope, revokedAt: null }, { $set: { revokedAt: Date.now() } });
+        const id = this.ids().create(subject);
+        const result = await (await this.rows()).updateMany({ _subject: id, ...this.scope, revokedAt: null }, { $set: { revokedAt: Date.now() } });
+        if (result.matchedCount) await this.revoked({ subject: String(id) });
     }
 
     async list(subject: string): Promise<AuthSession[]> {

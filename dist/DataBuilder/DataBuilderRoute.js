@@ -9,8 +9,11 @@ var __awaiter = (this && this.__awaiter) || function (thisArg, _arguments, P, ge
     });
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.dataBuilderRoute = exports.serveDataBuilder = void 0;
+exports.dataBuilderRoute = exports.resolveDataBuilderCollaboration = exports.dispatchDataBuilder = exports.serveDataBuilder = void 0;
 const DBConnection_1 = require("../Database/DBConnection");
+const ErrorHandler_1 = require("../ErrorHandling/ErrorHandler");
+const Response_1 = require("../Router/Response");
+const Router_1 = require("../Router/Router");
 const DataBuilder_1 = require("./DataBuilder");
 /** Shared v1 wire protocol for the router helper and existing controllers. */
 function serveDataBuilder(builder, req, res, connection) {
@@ -35,9 +38,9 @@ function serveDataBuilder(builder, req, res, connection) {
     });
 }
 exports.serveDataBuilder = serveDataBuilder;
-function dataBuilderRoute(options = {}) {
-    return (req, res) => __awaiter(this, void 0, void 0, function* () {
-        const builder = new DataBuilder_1.DataBuilder(options.connection);
+function configuredBuilder(req, options, revisioned) {
+    return __awaiter(this, void 0, void 0, function* () {
+        const builder = new DataBuilder_1.DataBuilder(options.connection, revisioned);
         if (Array.isArray(options.fieldTypes)) {
             for (const field of options.fieldTypes)
                 builder.registerFieldType(field);
@@ -55,7 +58,74 @@ function dataBuilderRoute(options = {}) {
             builder.registerType(type);
         if (options.configure)
             yield options.configure(builder, req);
-        return serveDataBuilder(builder, req, res, options.connection);
+        return builder;
     });
+}
+function authorizeDataBuilder(req, res, options) {
+    var _a, _b, _c;
+    return __awaiter(this, void 0, void 0, function* () {
+        if ((_a = options.domains) === null || _a === void 0 ? void 0 : _a.length) {
+            const match = Router_1.Router.resolveDomainMatch({ path: req.url, options }, req);
+            if (!match.matches)
+                throw Object.assign(new Error("Domain not authorized."), { statusCode: 403 });
+            Router_1.Router.applyDomainMatchToRequest(req, match);
+        }
+        try {
+            yield Router_1.Router.runMiddleware(options.middleware || [], req, res);
+        }
+        catch (error) {
+            if (!Router_1.Router.isMiddlewareRejectSignal(error))
+                throw error;
+            const statusCode = (_b = error.statusCode) !== null && _b !== void 0 ? _b : (res.statusCode >= 400 ? res.statusCode : 403);
+            throw Object.assign(new Error("Access denied."), { statusCode, body: (_c = error.body) !== null && _c !== void 0 ? _c : res.content });
+        }
+    });
+}
+function executeDataBuilder(req, res, options, forceRevision = false) {
+    return __awaiter(this, void 0, void 0, function* () {
+        const revisioned = (typeof options.revisioned === "function" ? yield options.revisioned(req) : !!options.revisioned) || forceRevision;
+        const builder = yield configuredBuilder(req, options, revisioned);
+        if (!revisioned)
+            return serveDataBuilder(builder, req, res, options.connection);
+        try {
+            return yield serveDataBuilder(builder, req, res, options.connection);
+        }
+        catch (error) {
+            const status = ErrorHandler_1.ErrorHandler.httpStatus(error);
+            if (status >= 500)
+                throw error;
+            return res.status(status).send(Object.assign(Object.assign({ status: "error", message: ErrorHandler_1.ErrorHandler.publicMessage(error) }, (status === 409 ? { code: "revision_conflict" } : error.code ? { code: error.code } : {})), (error.errors ? { errors: error.errors } : {})));
+        }
+    });
+}
+/** Entry point for trusted package transports. Only the six DataBuilder operations are available. */
+function dispatchDataBuilder(req, options, execution = {}) {
+    return __awaiter(this, void 0, void 0, function* () {
+        const res = new Response_1.Response();
+        try {
+            yield authorizeDataBuilder(req, res, options);
+            yield executeDataBuilder(req, res, options, execution.revisioned);
+            return { statusCode: res.statusCode, body: res.content };
+        }
+        catch (error) {
+            const statusCode = ErrorHandler_1.ErrorHandler.httpStatus(error);
+            if (statusCode >= 500)
+                yield ErrorHandler_1.ErrorHandler.report(error, { scope: "controller", source: "databuilder.dispatch" });
+            const body = statusCode < 500 && (error === null || error === void 0 ? void 0 : error.body) ? error.body : { status: "error", message: ErrorHandler_1.ErrorHandler.publicMessage(error) };
+            return { statusCode, body };
+        }
+    });
+}
+exports.dispatchDataBuilder = dispatchDataBuilder;
+function resolveDataBuilderCollaboration(req, options) {
+    return __awaiter(this, void 0, void 0, function* () {
+        yield authorizeDataBuilder(req, new Response_1.Response(), options);
+        const builder = yield configuredBuilder(req, options, true);
+        return builder.collaboration(req);
+    });
+}
+exports.resolveDataBuilderCollaboration = resolveDataBuilderCollaboration;
+function dataBuilderRoute(options = {}) {
+    return (req, res) => executeDataBuilder(req, res, options);
 }
 exports.dataBuilderRoute = dataBuilderRoute;

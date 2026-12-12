@@ -3,6 +3,8 @@ import type { Request } from "../Router/Request";
 import type { DataBuilderValidationRule } from "./DataBuilderValidationType";
 export type DataBuilderFieldOptions = {
     type?: string;
+    /** Exclude a field from shared drafts or explicitly enable a custom field. */
+    collaboration?: boolean;
     required?: boolean | ((data: any) => boolean | Promise<boolean>);
     validations?: DataBuilderValidationRule[];
     schema?: DataBuilderFields;
@@ -10,6 +12,20 @@ export type DataBuilderFieldOptions = {
 };
 export type DataBuilderFields = Record<string, DataBuilderFieldOptions>;
 export type DataBuilderErrors = Record<string, string>;
+/** Custom persistence must apply the supplied filter in the same atomic operation as its write. */
+export type DataBuilderRevisionAdapter = {
+    save?: (element: any, req: Request, guard: {
+        filter: Record<string, any> | null;
+        revision: string;
+        expectedRevision?: string;
+    }) => Promise<{
+        id: any;
+    } | null>;
+    delete?: (element: any, req: Request, guard: {
+        filter: Record<string, any>;
+        expectedRevision: string;
+    }) => Promise<boolean>;
+};
 export type DataBuilderSchema = {
     version: string;
     collection?: string;
@@ -19,6 +35,8 @@ export type DataBuilderSchema = {
     saveHandler?: (element: any, req: Request) => Promise<{
         id: any;
     } | null>;
+    /** Server-only guarded replacements for custom save/delete handlers. Null or false means conflict. */
+    revisionAdapter?: DataBuilderRevisionAdapter;
     beforeSave?: any;
     afterSave?: any;
     beforeDelete?: any;

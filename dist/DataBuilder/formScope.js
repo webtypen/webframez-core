@@ -4,18 +4,26 @@ exports.defaultFormFields = exports.unexpectedFormFields = exports.projectFormDa
 const DataBuilderFieldPath_1 = require("./DataBuilderFieldPath");
 const ModelForm_1 = require("./ModelForm");
 /** Standard layout slots accept v1 descriptors; custom slots accept explicit ModelForm nodes. */
-function formSchema(schema, definitions) {
+function formSchema(schema, definitions, restrict = false) {
     const selected = {};
     function bind(node) {
-        var _a;
+        var _a, _b, _c, _d;
         (0, DataBuilderFieldPath_1.assertFieldName)(node.field);
         if (!Object.prototype.hasOwnProperty.call(schema, node.field))
             throw new Error("Unknown form field: " + node.field);
         const source = schema[node.field];
         const field = Object.assign({}, source);
         if (Array.isArray(node.fields) && source.schema)
-            field.schema = formSchema(source.schema, node.fields);
-        if (((_a = selected[node.field]) === null || _a === void 0 ? void 0 : _a.schema) && field.schema)
+            field.schema = formSchema(source.schema, node.fields, restrict);
+        if (restrict) {
+            if (node.disabled || node.readOnly || ((_a = selected[node.field]) === null || _a === void 0 ? void 0 : _a.disabled))
+                field.disabled = true;
+            if (node.hidden === true || ((_b = selected[node.field]) === null || _b === void 0 ? void 0 : _b.hidden) === true)
+                field.hidden = true;
+            if (node.hidden || node.collaboration === false || ((_c = selected[node.field]) === null || _c === void 0 ? void 0 : _c.collaboration) === false)
+                field.collaboration = false;
+        }
+        if (((_d = selected[node.field]) === null || _d === void 0 ? void 0 : _d.schema) && field.schema)
             field.schema = Object.assign(Object.assign({}, selected[node.field].schema), field.schema);
         selected[node.field] = field;
     }

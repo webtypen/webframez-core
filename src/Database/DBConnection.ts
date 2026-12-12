@@ -3,6 +3,7 @@ import type { DatabaseIdAdapter, DocumentDatabase } from "./DatabaseAdapter";
 import { Config } from "../Config";
 import { DBDrivers } from "./DBDrivers";
 import { QueryBuilder } from "./QueryBuilder";
+import { startTiming } from "../Hooks/RequestTiming";
 
 type ObjectIDType = {
     noExceptions?: Boolean;
@@ -10,6 +11,7 @@ type ObjectIDType = {
 
 class DBConnectionFacade {
     connections: { [key: string]: any } = {};
+    private readonly pendingConnections = new Map<string, Promise<{ driver: any; client: any }>>();
 
     getConnectionConfig(connection?: string) {
         const dbconfig = Config.get("database");
@@ -82,23 +84,37 @@ class DBConnectionFacade {
             return this.connections[connectionName];
         }
 
-        // Create new connection and cache it
+        const pending = this.pendingConnections.get(connectionName);
+        if (pending) return pending;
+
+        const opening = this.openConnection(connectionName);
+        this.pendingConnections.set(connectionName, opening);
+        try {
+            const connection = await opening;
+            this.connections[connectionName] = connection;
+            return connection;
+        } finally {
+            this.pendingConnections.delete(connectionName);
+        }
+    }
+
+    private async openConnection(connectionName: string) {
         const driver = this.getConnectionDriver(connectionName);
         const client = await driver.connect();
-
-        this.connections[connectionName] = {
-            driver: driver,
-            client: client,
-        };
-
-        return this.connections[connectionName];
+        return { driver, client };
     }
 
     async runQuery(query: QueryBuilder, options?: { [name: string]: any }) {
         const mapping: any = query.modelMapping;
         const model = typeof mapping === "function" ? new mapping() : mapping;
         const connection = await this.getConnection(model?.__connection);
-        const data = await connection.driver.handleQueryBuilder(connection.client, query);
+        const done = startTiming("database");
+        let data;
+        try {
+            data = await connection.driver.handleQueryBuilder(connection.client, query);
+        } finally {
+            done?.();
+        }
 
         if (options && options.raw) {
             return data;
@@ -115,7 +131,12 @@ class DBConnectionFacade {
     async execute(data: any, connectionName?: string, options?: any) {
         const connection = await this.getConnection(connectionName);
 
-        return await connection.driver.execute(connection.client, data, options);
+        const done = startTiming("database");
+        try {
+            return await connection.driver.execute(connection.client, data, options);
+        } finally {
+            done?.();
+        }
     }
 
     async getDriver(connectionName?: string) {
