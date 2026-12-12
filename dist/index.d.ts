@@ -87,3 +87,4 @@ export { DataActivity } from "./DataActivity/DataActivity";
 export { DataActivityEntry } from "./DataActivity/DataActivityEntry";
 export type { DataActivityEvidence, DataActivityProvenance, DataActivityConfig, DataActivityModelOptions, DataActivitySetting, DataActivityIdentity, DataActivityActor, DataActivitySource, DataActivityContext, DataActivityTextPatch, DataActivityChange, DataActivityRecord } from "./DataActivity/DataActivityTypes";
 export { createDataActivityTextPatch, applyDataActivityTextPatch } from "./DataActivity/DataActivityDiff";
+export { modelAiContext, type ModelAiContext } from "./Database/ModelAiContext";

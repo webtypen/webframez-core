@@ -418,3 +418,17 @@ and filter `execution.type`, then load only relevant changes. This release adds
 the attribution foundation; it does not automatically inject history into prompts
 or expose a new history endpoint. Upgrade Core and AI together and deduplicate
 Core in the application dependency tree so Models and AI share one context store.
+
+## Model guidance for AI consumers
+
+Models can declare small server-owned agent instructions independently of activity logging:
+
+```ts
+__ai = {
+    instructions: "A scheduled event with description, start and end.",
+    botContext: { instructions: "Compare dates mentioned in the description with start and end." },
+    recordContext: true, // explicitly allow private record notes and ignore preferences
+};
+```
+
+`modelAiContext(Event)` returns normalized guidance with each text capped at 2,000 characters. `botContext: false` excludes the model from activity-based bot checks. `__ai` is framework metadata and is not saved with records. Bot review, source authorization, opt-out and scheduling live in `@webtypen/webframez-ai`; this declaration alone does not enable logging or expose model data to an agent.

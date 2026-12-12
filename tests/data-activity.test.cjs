@@ -767,3 +767,18 @@ test('HTTP ApiFunctions store the configured scope key and retain it across nest
     assert.deepEqual(events()[0].apiFunction, { scope: 'billing', name: 'save' });
     assert.equal(events()[0].source.type, 'databuilder'); assert.equal(events()[0].execution.type, 'user');
 });
+
+test('model AI guidance is bounded server metadata and never persisted with business data', async t => {
+    const { modelAiContext } = require('../dist');
+    const { Post, db } = fixture(t);
+    const row = Object.assign(new Post(), { title: 'Event', __ai: { instructions: 'x'.repeat(3000), botContext: { instructions: 'Compare dates' } } });
+    assert.equal(modelAiContext(row).instructions.length, 2000);
+    await row.save();
+    assert.equal(db().table('posts')[0].__ai, undefined);
+    class Disabled extends Post { __ai = { instructions: 'Description', botContext: false }; }
+    assert.equal(modelAiContext(Disabled).botContext, false);
+    assert.equal(modelAiContext(Disabled).recordContext, false);
+    class Explicit extends Post { __ai = { recordContext: true }; }
+    assert.equal(modelAiContext(Explicit).recordContext, true);
+    assert.equal(modelAiContext({ __ai: { recordContext: 'true' } }).recordContext, false);
+});

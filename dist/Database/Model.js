@@ -132,6 +132,7 @@ class Model {
             "__hidden",
             "__dependencies",
             "__dataActivity",
+            "__ai",
         ];
     }
     static objectId(val, options) {

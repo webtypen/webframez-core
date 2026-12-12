@@ -14,7 +14,7 @@ var __exportStar = (this && this.__exportStar) || function(m, exports) {
     for (var p in m) if (p !== "default" && !Object.prototype.hasOwnProperty.call(exports, p)) __createBinding(exports, m, p);
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.applyDataActivityTextPatch = exports.createDataActivityTextPatch = exports.DataActivityEntry = exports.DataActivity = exports.defaultFormFields = exports.LegacyFieldTypeAdapter = exports.Forms = exports.Validates = exports.Field = exports.ModelForm = void 0;
+exports.modelAiContext = exports.applyDataActivityTextPatch = exports.createDataActivityTextPatch = exports.DataActivityEntry = exports.DataActivity = exports.defaultFormFields = exports.LegacyFieldTypeAdapter = exports.Forms = exports.Validates = exports.Field = exports.ModelForm = void 0;
 __exportStar(require("./Config"), exports);
 __exportStar(require("./Functions/DateFunctions"), exports);
 __exportStar(require("./Functions/FileFunctions"), exports);
@@ -111,3 +111,5 @@ Object.defineProperty(exports, "DataActivityEntry", { enumerable: true, get: fun
 var DataActivityDiff_1 = require("./DataActivity/DataActivityDiff");
 Object.defineProperty(exports, "createDataActivityTextPatch", { enumerable: true, get: function () { return DataActivityDiff_1.createDataActivityTextPatch; } });
 Object.defineProperty(exports, "applyDataActivityTextPatch", { enumerable: true, get: function () { return DataActivityDiff_1.applyDataActivityTextPatch; } });
+var ModelAiContext_1 = require("./Database/ModelAiContext");
+Object.defineProperty(exports, "modelAiContext", { enumerable: true, get: function () { return ModelAiContext_1.modelAiContext; } });
