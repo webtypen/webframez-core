@@ -10,6 +10,7 @@ var __awaiter = (this && this.__awaiter) || function (thisArg, _arguments, P, ge
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.ApiScopeRegistry = void 0;
+const DataActivity_1 = require("../DataActivity/DataActivity");
 const ErrorHandler_1 = require("../ErrorHandling/ErrorHandler");
 const Route_1 = require("../Router/Route");
 const ApiFunctionUtils_1 = require("./ApiFunctionUtils");
@@ -93,7 +94,7 @@ class ApiScopeRegistryFacade {
                 const context = yield (0, ApiFunctionUtils_1.runApiScopeRegistrationMiddleware)(registration, req, res);
                 const paramsSource = (func.requestMethod || req.method).toUpperCase() === "GET" ? req.query : req.body;
                 const params = (0, ApiFunctionUtils_1.validateApiFunctionParams)(func.params || {}, paramsSource || {});
-                const result = yield ErrorHandler_1.ErrorHandler.withContext({ api: { scope: registration.scopeClass.name, function: func.key } }, () => func.handle({ context, params, request: req, response: res }));
+                const result = yield ErrorHandler_1.ErrorHandler.withContext({ api: { scope: registration.scopeClass.name, function: func.key } }, () => DataActivity_1.DataActivity.withRequest(req, () => DataActivity_1.DataActivity.withContext({ source: { type: "apiFunction", scope: registration.scopeClass.name, name: func.key } }, () => func.handle({ context, params, request: req, response: res }))));
                 return (0, ApiFunctionUtils_1.toApiFunctionHttpResult)(res, result);
             }
             catch (error) {

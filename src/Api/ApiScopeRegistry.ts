@@ -1,3 +1,4 @@
+import { DataActivity } from "../DataActivity/DataActivity";
 import { ErrorHandler } from "../ErrorHandling/ErrorHandler";
 import { Route } from "../Router/Route";
 import { Request } from "../Router/Request";
@@ -130,7 +131,8 @@ class ApiScopeRegistryFacade {
             const context = await runApiScopeRegistrationMiddleware(registration, req, res);
             const paramsSource = (func.requestMethod || req.method).toUpperCase() === "GET" ? req.query : req.body;
             const params = validateApiFunctionParams(func.params || {}, paramsSource || {});
-            const result = await ErrorHandler.withContext({ api: { scope: registration.scopeClass.name, function: func.key } }, () => func.handle({ context, params, request: req, response: res }));
+            const result = await ErrorHandler.withContext({ api: { scope: registration.scopeClass.name, function: func.key } }, () => DataActivity.withRequest(req, () => DataActivity.withContext({ source: { type: "apiFunction", scope: registration.scopeClass.name, name: func.key } },
+                () => func.handle({ context, params, request: req, response: res }))));
             return toApiFunctionHttpResult(res, result);
         } catch (error: any) {
             await ErrorHandler.report(error, { scope: "controller", source: "api.function", api: { scope: registration.scopeClass.name, function: func.key } });

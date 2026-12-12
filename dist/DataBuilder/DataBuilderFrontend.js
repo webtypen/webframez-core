@@ -39,7 +39,7 @@ function fieldsForFrontend(fields, payload, childrenForFrontend = fieldsForFront
 exports.fieldsForFrontend = fieldsForFrontend;
 function typeForFrontend(type, req, structured = false) {
     return __awaiter(this, void 0, void 0, function* () {
-        const { model: _model } = type, publicType = __rest(type, ["model"]);
+        const { model: _model, dataActivity: _activity } = type, publicType = __rest(type, ["model", "dataActivity"]);
         type = publicType;
         const newData = {};
         if (structured) {
@@ -48,6 +48,7 @@ function typeForFrontend(type, req, structured = false) {
                 if (typeof main[key] === "function")
                     main[key] = yield main[key](req);
             }
+            delete main.dataActivity;
             delete main.onSaveRedirect;
             delete main.onDeleteRedirect;
             return Object.assign(Object.assign({}, type), { forms: { main } });
@@ -59,6 +60,8 @@ function typeForFrontend(type, req, structured = false) {
                     newData.forms = yield type.forms(req);
                     if (newData === null || newData === void 0 ? void 0 : newData.forms) {
                         for (let form in newData.forms) {
+                            newData.forms[form] = Object.assign({}, newData.forms[form]);
+                            delete newData.forms[form].dataActivity;
                             if (typeof newData.forms[form].pageActions === "function") {
                                 newData.forms[form].pageActions = yield newData.forms[form].pageActions(req);
                             }

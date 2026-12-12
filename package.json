@@ -1,6 +1,6 @@
 {
     "name": "@webtypen/webframez-core",
-    "version": "0.3.120",
+    "version": "0.3.121",
     "description": "The core package of the typescript based webframez (web-framework) by webtypen.de",
     "homepage": "https://webtypen.de/",
     "license": "MIT",
@@ -37,7 +37,8 @@
         "docs/errors.md",
         "build-cache.js",
         "build-cache.d.ts",
-        "docs/datatables.md"
+        "docs/datatables.md",
+        "docs/data-activity.md"
     ],
     "scripts": {
         "build": "tsc",

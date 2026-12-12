@@ -88,3 +88,8 @@ export { defaultFormFields } from "./DataBuilder/formScope";
 export * from "./Queue/QueueExecutionContext";
 
 export * from "./Database/ModelPersistence";
+
+export { DataActivity } from "./DataActivity/DataActivity";
+export { DataActivityEntry } from "./DataActivity/DataActivityEntry";
+export type { DataActivityConfig, DataActivityModelOptions, DataActivitySetting, DataActivityIdentity, DataActivityActor, DataActivitySource, DataActivityContext, DataActivityTextPatch, DataActivityChange, DataActivityRecord } from "./DataActivity/DataActivityTypes";
+export { createDataActivityTextPatch, applyDataActivityTextPatch } from "./DataActivity/DataActivityDiff";

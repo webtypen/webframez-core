@@ -12,6 +12,13 @@ This README reflects the current API in this repository and focuses on:
 - Structured error reporting and execution context
 - Session, browser and cross-instance authentication
 
+## Data activity history
+
+Optional Model and DataBuilder activity logging is disabled by default. Enable it
+with `config.dataActivity.enabled`, override it per Model or form, and record
+users, sessions and API-key identities alongside field changes. See
+[DataActivity configuration and integration examples](docs/data-activity.md).
+
 ## Requirements
 
 - Node.js `>= 20` (recommended)

@@ -1,3 +1,4 @@
+import type { DataActivitySetting } from "../DataActivity/DataActivityTypes";
 import type { Request } from "../Router/Request";
 import type { DataBuilderValidationRule } from "./DataBuilderValidationType";
 export type DataBuilderFieldOptions = {
@@ -72,10 +73,14 @@ export type DataBuilderFormLayoutDefinition = {
 };
 export type DataBuilderFormDefinition = DataBuilderFormFieldDefinition | DataBuilderFormTabsDefinition | DataBuilderFormLayoutDefinition;
 export type DataBuilderForm = {
+    /** Server-only activity override for this form operation. */
+    dataActivity?: DataActivitySetting;
     fields: DataBuilderFormDefinition[] | ((req: Request) => DataBuilderFormDefinition[] | Promise<DataBuilderFormDefinition[]>);
     [key: string]: any;
 };
 export type DataBuilderType = {
+    /** Server-only activity policy; never accepted from submitted form data. */
+    dataActivity?: DataActivitySetting;
     /** Server-only identity for optional model persistence observers. */
     model?: new (...args: any[]) => any;
     key: string;

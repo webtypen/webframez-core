@@ -1,3 +1,6 @@
+import { DataActivity } from "../DataActivity/DataActivity";
+import type { DataActivityWrite } from "../DataActivity/DataActivityTypes";
+import { Config } from "../Config";
 import { ModelPersistence } from "../Database/ModelPersistence";
 import type { DocumentDatabase } from "../Database/DatabaseAdapter";
 import { Request } from "../Router/Request";
@@ -28,6 +31,21 @@ export class DataBuilder {
 
     private resolveType(req: Request) {
         return this.forms.resolve(this.getTypeFromRequest(req), req);
+    }
+
+    private activity(type: DataBuilderType, req: Request, db: DocumentDatabase, action: "save" | "delete", id: () => any, before: any): DataActivityWrite {
+        const primaryKey = type.schema.primaryKey || "_id";
+        return {
+            model: type.model, collection: type.schema.collection, primaryKey,
+            connection: this.connection ?? Config.get("database.defaultConnection"),
+            action, setting: type.dataActivity, request: req,
+            source: { type: "databuilder", name: type.key }, id, before: () => before,
+            load: async value => {
+                if (value == null) return null;
+                const normalized = type.schema.primaryKeyPlain ? String(value) : await this.objectId(value);
+                return db.collection(type.schema.collection!).findOne({ [primaryKey]: { $in: [value, String(value), normalized] } });
+            },
+        };
     }
 
     getType(key: string) {
@@ -183,6 +201,12 @@ export class DataBuilder {
     }
 
     async save(db: DocumentDatabase, req: Request) {
+        return DataActivity.withRequest(req, () => DataActivity.withContext({ source: {
+            type: "databuilder", name: typeof req?.body?.__builder_type === "string" ? req.body.__builder_type : undefined,
+        } }, () => this.saveScoped(db, req)));
+    }
+
+    private async saveScoped(db: DocumentDatabase, req: Request) {
         if (!req || !req.body || typeof req.body !== "object") {
             throw new Error("Missing request-body ...");
         }
@@ -327,8 +351,10 @@ export class DataBuilder {
             }
 
         };
+        const activity = this.activity(type, req, db, "save", () => changedId ?? updateId, updateId ? beforePersistence : null);
         if (tracked) {
             await ModelPersistence.run({
+                activity,
                 model: type.model!, action: "save", before: updateId ? beforePersistence : null,
                 after: element, request: req, reason: "databuilder",
                 validate: async () => {
@@ -336,7 +362,7 @@ export class DataBuilder {
                     if (Object.keys(checked || {}).length) throw Object.assign(new Error("Validierung fehlgeschlagen."), { errors: checked, status: 422 });
                 },
             }, persist);
-        } else await persist({ conditions: {} });
+        } else await DataActivity.track(activity, () => persist({ conditions: {} }));
 
         if (typeof type.schema.afterSave === "function") {
             await type.schema.afterSave(element, req);
@@ -358,6 +384,12 @@ export class DataBuilder {
     }
 
     async delete(db: DocumentDatabase, req: Request) {
+        return DataActivity.withRequest(req, () => DataActivity.withContext({ source: {
+            type: "databuilder", name: typeof req?.body?.__builder_type === "string" ? req.body.__builder_type : undefined,
+        } }, () => this.deleteScoped(db, req)));
+    }
+
+    private async deleteScoped(db: DocumentDatabase, req: Request) {
         if (!req || !req.body || typeof req.body !== "object" || !req.body.__builder_id || req.body.__builder_id.toString().trim() === "") {
             throw new Error("Missing id ...");
         }
@@ -392,6 +424,7 @@ export class DataBuilder {
             throw new Error("Element '" + req.body.__builder_id + "' not found ...");
         }
 
+        const activity = this.activity(type, req, db, "delete", () => element[type.schema.primaryKey || "_id"], ModelPersistence.snapshot(element));
         if (typeof type.schema.beforeDelete === "function") {
             await type.schema.beforeDelete(element, req);
         }
@@ -404,8 +437,8 @@ export class DataBuilder {
             }
         };
         if (ModelPersistence.observes(type.model)) {
-            await ModelPersistence.run({ model: type.model!, action: "delete", before: element, after: null, request: req, reason: "databuilder" }, remove);
-        } else await remove({ conditions: {} });
+            await ModelPersistence.run({ model: type.model!, action: "delete", before: element, after: null, request: req, reason: "databuilder", activity }, remove);
+        } else await DataActivity.track(activity, () => remove({ conditions: {} }));
 
         if (typeof type.schema.afterDelete === "function") {
             await type.schema.afterDelete(element, req);

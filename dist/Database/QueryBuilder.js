@@ -10,6 +10,7 @@ var __awaiter = (this && this.__awaiter) || function (thisArg, _arguments, P, ge
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.QueryBuilder = void 0;
+const DataActivity_1 = require("../DataActivity/DataActivity");
 const DBConnection_1 = require("./DBConnection");
 class QueryBuilder {
     constructor() {
@@ -112,7 +113,12 @@ class QueryBuilder {
         return __awaiter(this, void 0, void 0, function* () {
             this.mode =
                 options && options.mode === "deleteOne" ? "deleteOne" : "delete";
-            yield DBConnection_1.DBConnection.runQuery(this);
+            const filter = { query: this.query, database: this.database };
+            if (this.modelMapping) {
+                yield DataActivity_1.DataActivity.operation({ model: this.modelMapping, collection: this.queryTable, action: "delete" }, this.mode === "deleteOne" ? "query.deleteOne" : "query.deleteMany", filter, undefined, () => DBConnection_1.DBConnection.runQuery(this));
+            }
+            else
+                yield DBConnection_1.DBConnection.runQuery(this);
             return true;
         });
     }

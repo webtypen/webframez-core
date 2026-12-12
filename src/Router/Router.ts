@@ -1,3 +1,4 @@
+import { DataActivity } from "../DataActivity/DataActivity";
 import { Config } from "../Config";
 import { normalizeBasename } from "../routing";
 import { IncomingMessage, ServerResponse } from "http";
@@ -563,7 +564,6 @@ class RouterFacade {
         }
 
         let request: Request;
-        let routeOperationId: string | null = null;
 
         try {
             request = await this.mapRequest(req, options);
@@ -614,6 +614,12 @@ class RouterFacade {
             return errorResult;
         }
 
+        return DataActivity.withRequest(request, () => DataActivity.withContext({ requestId: httpOperationId },
+            () => this.handleActivityRequest(request, res, httpOperationId)));
+    }
+
+    private async handleActivityRequest(request: Request, res: null | ServerResponse, httpOperationId: string) {
+        let routeOperationId: string | null = null;
         const route = this.dissolve(request);
         const response = new Response({ mode: this.mode });
         if (res) {
@@ -747,9 +753,11 @@ class RouterFacade {
                     return unknownMethodResult;
                 }
 
-                result = await controllerInstance[route.method_name].bind(controllerInstance)(request, response);
+                result = await DataActivity.withContext({ source: { type: "http", name: route.path } },
+                    () => controllerInstance[route.method_name!].bind(controllerInstance)(request, response));
             } else {
-                result = await route.component(request, response);
+                result = await DataActivity.withContext({ source: { type: "http", name: route.path } },
+                    () => route.component(request, response));
             }
             const returnResult = this.handleReturn(request, response, result);
             if (WebframezHooks.hasListeners("route.handler.end")) {

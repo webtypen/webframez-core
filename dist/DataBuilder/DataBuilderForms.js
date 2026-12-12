@@ -68,19 +68,21 @@ class DataBuilderForms {
         return this;
     }
     resolve(type, req) {
-        var _a, _b;
+        var _a, _b, _c, _d, _e, _f;
         return __awaiter(this, void 0, void 0, function* () {
             const definition = this.forms.get(type.key);
-            if (!definition)
-                return { type, structured: false };
+            if (!definition) {
+                const forms = typeof type.forms === "function" ? yield type.forms(req) : type.forms;
+                return { type: Object.assign(Object.assign({}, type), { dataActivity: (_b = (_a = forms === null || forms === void 0 ? void 0 : forms.main) === null || _a === void 0 ? void 0 : _a.dataActivity) !== null && _b !== void 0 ? _b : type.dataActivity }), structured: false };
+            }
             const fields = typeof type.schema.fields === "function" ? yield type.schema.fields(req) : type.schema.fields;
-            const context = { request: req, model: definition.model, data: (_a = req.body) === null || _a === void 0 ? void 0 : _a.data, id: (_b = req.body) === null || _b === void 0 ? void 0 : _b.__builder_id };
+            const context = { request: req, model: definition.model, data: (_c = req.body) === null || _c === void 0 ? void 0 : _c.data, id: (_d = req.body) === null || _d === void 0 ? void 0 : _d.__builder_id };
             const form = definition.form ? new definition.form() : null;
             const layout = form ? yield form.layout(context) : (0, formScope_1.defaultFormFields)(fields);
             const options = form ? yield form.options(context) : {};
             return {
                 structured: true,
-                type: Object.assign(Object.assign({}, type), { schema: Object.assign(Object.assign({}, type.schema), { fields: (0, formScope_1.formSchema)(fields, layout) }), forms: { main: Object.assign(Object.assign({}, options), { fields: layout }) } }),
+                type: Object.assign(Object.assign({}, type), { dataActivity: (_f = (_e = form === null || form === void 0 ? void 0 : form.dataActivity) !== null && _e !== void 0 ? _e : options.dataActivity) !== null && _f !== void 0 ? _f : type.dataActivity, schema: Object.assign(Object.assign({}, type.schema), { fields: (0, formScope_1.formSchema)(fields, layout) }), forms: { main: Object.assign(Object.assign({}, options), { fields: layout }) } }),
             };
         });
     }

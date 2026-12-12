@@ -1,3 +1,4 @@
+import { DataActivity } from "../DataActivity/DataActivity";
 import { DBConnection } from "./DBConnection";
 import { Model } from "./Model";
 
@@ -114,7 +115,12 @@ export class QueryBuilder {
     this.mode =
       options && options.mode === "deleteOne" ? "deleteOne" : "delete";
 
-    await DBConnection.runQuery(this);
+    const filter = { query: this.query, database: this.database };
+    if (this.modelMapping) {
+      await DataActivity.operation({ model: this.modelMapping, collection: this.queryTable, action: "delete" },
+        this.mode === "deleteOne" ? "query.deleteOne" : "query.deleteMany", filter, undefined,
+        () => DBConnection.runQuery(this));
+    } else await DBConnection.runQuery(this);
     return true;
   }
 }

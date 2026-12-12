@@ -64,7 +64,10 @@ export class DataBuilderForms {
 
     async resolve(type: DataBuilderType, req: Request): Promise<ResolvedDataBuilderForm> {
         const definition = this.forms.get(type.key);
-        if (!definition) return { type, structured: false };
+        if (!definition) {
+            const forms = typeof type.forms === "function" ? await type.forms(req) : type.forms;
+            return { type: { ...type, dataActivity: forms?.main?.dataActivity ?? type.dataActivity }, structured: false };
+        }
 
         const fields = typeof type.schema.fields === "function" ? await type.schema.fields(req) : type.schema.fields;
         const context = { request: req, model: definition.model, data: req.body?.data, id: req.body?.__builder_id };
@@ -75,6 +78,7 @@ export class DataBuilderForms {
             structured: true,
             type: {
                 ...type,
+                dataActivity: form?.dataActivity ?? options.dataActivity ?? type.dataActivity,
                 schema: { ...type.schema, fields: formSchema(fields, layout) },
                 forms: { main: { ...options, fields: layout } },
             },

@@ -36,6 +36,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.ModelPersistence = void 0;
+const DataActivity_1 = require("../DataActivity/DataActivity");
 const async_hooks_1 = require("async_hooks");
 const crypto_1 = require("crypto");
 const cloneDeep_1 = __importDefault(require("lodash/cloneDeep"));
@@ -114,7 +115,11 @@ class ModelPersistence {
                     }
                     yield this.validate(context);
                     context.phase = "write";
-                    const result = yield write(context);
+                    const result = yield DataActivity_1.DataActivity.track(context.activity ? Object.assign(Object.assign({}, context.activity), { operationId: context.activity.operationId || context.operationId }) : {
+                        model: input.model, action: input.action, request: context.request,
+                        operationId: context.operationId, before: () => context.before,
+                        id: () => { var _a, _b, _c; return (_b = (_a = context.after) === null || _a === void 0 ? void 0 : _a[primaryKey]) !== null && _b !== void 0 ? _b : (_c = context.before) === null || _c === void 0 ? void 0 : _c[primaryKey]; },
+                    }, () => write(context));
                     context.phase = "committed";
                     persisted = true;
                     for (const observer of observers)

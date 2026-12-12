@@ -12,6 +12,7 @@ export declare class DataBuilder {
     constructor(connection?: string | undefined);
     private objectId;
     private resolveType;
+    private activity;
     getType(key: string): DataBuilderType | null;
     registerType(type: DataBuilderType): this;
     registerModelType(key: string, model: any): this;
@@ -47,6 +48,7 @@ export declare class DataBuilder {
         data: any;
         errors?: undefined;
     }>;
+    private saveScoped;
     delete(db: DocumentDatabase, req: Request): Promise<{
         status: string;
         data: {
@@ -54,6 +56,7 @@ export declare class DataBuilder {
             redirect: any;
         };
     }>;
+    private deleteScoped;
     details(db: DocumentDatabase, req: Request): Promise<{
         status: string;
         data: any;

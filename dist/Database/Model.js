@@ -13,6 +13,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.Model = exports.hasManyArray = exports.hasMany = exports.hasOne = void 0;
+const DataActivity_1 = require("../DataActivity/DataActivity");
 const set_1 = __importDefault(require("lodash/set"));
 const ModelPersistence_1 = require("./ModelPersistence");
 const DBConnection_1 = require("./DBConnection");
@@ -130,6 +131,7 @@ class Model {
             "__is_deleted",
             "__hidden",
             "__dependencies",
+            "__dataActivity",
         ];
     }
     static objectId(val, options) {
@@ -151,7 +153,7 @@ class Model {
         return __awaiter(this, void 0, void 0, function* () {
             const model = new this();
             const store = yield DBConnection_1.DBConnection.getDocumentStore(model.__connection);
-            const record = yield store.collection(model.__table).findOneAndUpdate(filter, update, { returnDocument: "after" });
+            const record = yield DataActivity_1.DataActivity.operation({ model, action: "save" }, "findOneAndUpdate", filter, update, () => store.collection(model.__table).findOneAndUpdate(filter, update, { returnDocument: "after" }));
             return record ? DBConnection_1.DBConnection.mapDataToModel(this, record) : null;
         });
     }
@@ -160,7 +162,7 @@ class Model {
         return __awaiter(this, void 0, void 0, function* () {
             const model = new this();
             const store = yield DBConnection_1.DBConnection.getDocumentStore(model.__connection);
-            return yield store.collection(model.__table).updateMany(filter, update, options);
+            return DataActivity_1.DataActivity.operation({ model, action: "save" }, "updateManyWhere", filter, update, () => store.collection(model.__table).updateMany(filter, update, options));
         });
     }
     /**
@@ -342,26 +344,29 @@ class Model {
                 }));
             }
             let status = null;
-            if (this[this.__primaryKey] !== undefined && this[this.__primaryKey]) {
-                // Update
-                status = yield DBConnection_1.DBConnection.execute({
-                    type: "updateOne",
-                    table: this.__table,
-                    primaryKey: this.__primaryKey,
-                    filter: { [this.__primaryKey]: this[this.__primaryKey] },
-                    data: this.getModelData(),
-                }, this.__connection);
-            }
-            else {
-                // Insert
-                status = yield DBConnection_1.DBConnection.execute({
-                    type: "insertOne",
-                    table: this.__table,
-                    primaryKey: this.__primaryKey,
-                    data: this.getModelData(),
-                }, this.__connection);
-            }
-            // onModelSave
+            yield DataActivity_1.DataActivity.track({ model: this, action: "save",
+                id: () => { var _a; return (_a = this[this.__primaryKey]) !== null && _a !== void 0 ? _a : status === null || status === void 0 ? void 0 : status.insertedId; } }, () => __awaiter(this, void 0, void 0, function* () {
+                if (this[this.__primaryKey] !== undefined && this[this.__primaryKey]) {
+                    // Update
+                    status = yield DBConnection_1.DBConnection.execute({
+                        type: "updateOne",
+                        table: this.__table,
+                        primaryKey: this.__primaryKey,
+                        filter: { [this.__primaryKey]: this[this.__primaryKey] },
+                        data: this.getModelData(),
+                    }, this.__connection);
+                }
+                else {
+                    // Insert
+                    status = yield DBConnection_1.DBConnection.execute({
+                        type: "insertOne",
+                        table: this.__table,
+                        primaryKey: this.__primaryKey,
+                        data: this.getModelData(),
+                    }, this.__connection);
+                }
+            }));
+            // Keep driver mapping outside the committed write boundary.
             const driver = yield DBConnection_1.DBConnection.getDriver(this.__connection);
             return driver.onModelSave(this, status);
         });
@@ -390,13 +395,15 @@ class Model {
             if (!this[this.__primaryKey]) {
                 throw new Error("Missing primary-key-value for update ...");
             }
-            yield DBConnection_1.DBConnection.execute({
-                type: "updateOne",
-                table: this.__table,
-                primaryKey: this.__primaryKey,
-                filter: { [this.__primaryKey]: this[this.__primaryKey] },
-                data: updateData,
-            }, this.__connection);
+            yield DataActivity_1.DataActivity.track({ model: this, action: "save" }, () => __awaiter(this, void 0, void 0, function* () {
+                yield DBConnection_1.DBConnection.execute({
+                    type: "updateOne",
+                    table: this.__table,
+                    primaryKey: this.__primaryKey,
+                    filter: { [this.__primaryKey]: this[this.__primaryKey] },
+                    data: updateData,
+                }, this.__connection);
+            }));
         });
     }
     /**
@@ -421,13 +428,15 @@ class Model {
             if (!this[this.__primaryKey]) {
                 return false;
             }
-            const queryBuilder = new QueryBuilder_1.QueryBuilder();
-            queryBuilder.setModelMapping(this);
-            queryBuilder.table(this.__table);
-            queryBuilder.where(this.__primaryKey, "=", this[this.__primaryKey]);
-            yield queryBuilder.delete({ mode: "deleteOne" });
-            this.__is_deleted = true;
-            return true;
+            return DataActivity_1.DataActivity.track({ model: this, action: "delete" }, () => __awaiter(this, void 0, void 0, function* () {
+                const queryBuilder = new QueryBuilder_1.QueryBuilder();
+                queryBuilder.setModelMapping(this);
+                queryBuilder.table(this.__table);
+                queryBuilder.where(this.__primaryKey, "=", this[this.__primaryKey]);
+                yield queryBuilder.delete({ mode: "deleteOne" });
+                this.__is_deleted = true;
+                return true;
+            }));
         });
     }
 }

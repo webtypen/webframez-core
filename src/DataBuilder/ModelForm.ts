@@ -1,3 +1,4 @@
+import type { DataActivitySetting } from "../DataActivity/DataActivityTypes";
 import type { Request } from "../Router/Request";
 import type { DataBuilderForm, DataBuilderFormDefinition, DataBuilderFormFieldDefinition } from "./DataBuilderTypes";
 
@@ -19,6 +20,7 @@ export type ModelFormConstructor = new () => ModelForm<any>;
 /** Request-local, server-side form definition. Component names use the frontend registry. */
 export abstract class ModelForm<T = any> {
     key = "main";
+    dataActivity?: DataActivitySetting;
 
     abstract layout(context: ModelFormContext<T>): DataBuilderFormDefinition[] | Promise<DataBuilderFormDefinition[]>;
 

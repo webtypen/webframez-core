@@ -1,0 +1,404 @@
+import { AsyncLocalStorage } from "async_hooks";
+import { randomUUID } from "crypto";
+import cloneDeep from "lodash/cloneDeep";
+import get from "lodash/get";
+import { Config } from "../Config";
+import { DBConnection } from "../Database/DBConnection";
+import { ErrorHandler } from "../ErrorHandling/ErrorHandler";
+import type { Request } from "../Router/Request";
+import { dataActivityChanges } from "./DataActivityDiff";
+import { DataActivityBudget, DataActivityLimitError, dataActivityLimits } from "./DataActivityLimits";
+import type { DataActivityConfig, DataActivityContext, DataActivityModelOptions, DataActivityRecord, DataActivitySetting, DataActivityWrite } from "./DataActivityTypes";
+
+type Target = {
+    model?: string;
+    collection: string;
+    connection?: string;
+    primaryKey: string;
+    id: () => any;
+    load: (id: any) => Promise<{ exists: boolean; data?: any; limited?: boolean }>;
+    options: DataActivityModelOptions;
+    enabled: boolean;
+};
+
+type PendingEvent = { target: Target; event: DataActivityRecord };
+
+type WriteScope = { target: Target; parent?: WriteScope; pending: PendingEvent[]; closed?: boolean;
+    snapshot?: { id: string; data: any; exists: boolean; limited: boolean; policy: string } };
+
+type ContextScope = DataActivityContext & { request?: Request; internal?: boolean };
+
+const defaultsExcluded = ["__builder", "__referenceRevision"];
+
+function options(value?: DataActivitySetting): DataActivityModelOptions {
+    return typeof value === "boolean" ? { enabled: value } : value || {};
+}
+
+/** Fail-open activity capture. It never changes a write's filter, validation or return value. */
+export class DataActivity {
+    private static context = new AsyncLocalStorage<ContextScope>();
+    private static writes = new AsyncLocalStorage<WriteScope>();
+    private static instrumentedModels = new WeakSet<Function>();
+
+    /** Opt driver Model subclasses with overriding write methods into passive capture. Register once at setup. */
+    static instrumentModel(model: new (...args: any[]) => any) {
+        if (this.instrumentedModels.has(model)) return;
+        this.instrumentedModels.add(model);
+        for (const method of ["save", "update", "delete"]) {
+            const descriptor = Object.getOwnPropertyDescriptor(model.prototype, method);
+            if (typeof descriptor?.value !== "function") continue;
+            const original = descriptor.value;
+            Object.defineProperty(model.prototype, method, { ...descriptor, value: function (this: any, ...args: any[]) {
+                return DataActivity.track({ model: this, action: method === "delete" ? "delete" : "save" }, () => original.apply(this, args));
+            } });
+        }
+        for (const method of ["create", "createMany", "updateOneWhere", "updateManyWhere", "updateReturning", "findOneAndUpdate", "deleteOneWhere", "deleteManyWhere"]) {
+            const descriptor = Object.getOwnPropertyDescriptor(model, method);
+            if (typeof descriptor?.value !== "function") continue;
+            const original = descriptor.value;
+            Object.defineProperty(model, method, { ...descriptor, value: async function (this: any, ...args: any[]) {
+                const instance = new this();
+                if (method === "create") {
+                    let result: any;
+                    return DataActivity.track({ model: instance, action: "save", id: () => result?.[instance.__primaryKey] ?? args[0]?.[instance.__primaryKey] },
+                        async () => { result = await original.apply(this, args); return result; });
+                }
+                return DataActivity.operation({ model: instance, action: method.startsWith("delete") ? "delete" : "save" }, method,
+                    method === "createMany" ? {} : args[0], method.startsWith("update") || method === "findOneAndUpdate" ? args[1] : undefined,
+                    () => original.apply(this, args));
+            } });
+        }
+    }
+
+    static withContext<T>(context: DataActivityContext, callback: () => T): T {
+        return this.context.run({ ...this.context.getStore(), ...context }, callback);
+    }
+
+    static withRequest<T>(request: Request, callback: () => T): T {
+        return this.context.run({ ...this.context.getStore(), request,
+            requestId: this.context.getStore()?.requestId || randomUUID() }, callback);
+    }
+
+    private static config(): DataActivityConfig {
+        return Config.get("dataActivity") || {};
+    }
+
+    private static target(input: DataActivityWrite): Target {
+        const model = typeof input.model === "function" ? new input.model() : input.model;
+        const config = this.config(), modelOptions = options(model?.__dataActivity), override = options(input.setting);
+        const resolved = { ...config, ...modelOptions, ...override };
+        resolved.excludeFields = [...defaultsExcluded, ...(config.excludeFields || []), ...(model?.__hidden || []),
+            ...(modelOptions.excludeFields || []), ...(override.excludeFields || [])];
+        const collection = input.collection ?? model?.__table ?? "";
+        const connection = input.connection ?? model?.__connection ?? Config.get("database.defaultConnection");
+        const primaryKey = input.primaryKey ?? model?.__primaryKey ?? "_id";
+        return {
+            model: model?.constructor?.name, collection, connection, primaryKey, options: resolved,
+            enabled: !!resolved.enabled && collection !== (config.collection || "data_activities") && collection !== "data_activities",
+            id: input.id || (() => model?.[primaryKey]),
+            load: async id => {
+                if (id == null) return { exists: false };
+                if (input.load) {
+                    const data = await input.load(id);
+                    return { exists: data != null, data };
+                }
+                if (config.readSnapshot) return config.readSnapshot({ collection, connection, primaryKey, id,
+                    maxBytes: dataActivityLimits(resolved).maxSnapshotBytes });
+                const store = await DBConnection.getDocumentStore(connection);
+                const adapter = DBConnection.getIdAdapter(connection);
+                const data = await store.collection(collection).findOne({ [primaryKey]: { $in: [id, String(id), adapter.normalize(id)] } });
+                return { exists: data != null, data };
+            },
+        };
+    }
+
+    private static excluded(path: string[], exclusions: string[]) {
+        if (path.some(part => /^(password|passwd|secret|clientsecret|apikey|apikeypublic|authorization|cookie|setcookie|accesstoken|refreshtoken|authtoken|csrftoken|token|accesshash|refreshhash|csrfhash|usedrefreshhashes|credentialstate)(hash|salt|digest)?$/i.test(part.replace(/[_-]/g, "")))) return true;
+        return exclusions.some(pattern => {
+            const parts = pattern.replace(/\[(\d+|\*)\]/g, ".$1").split(".");
+            return parts.length <= path.length && parts.every((part, index) => part === "*" || part === path[index]);
+        });
+    }
+
+    /** Operator keys do not alter document paths, so $set/$and cannot bypass exclusions. */
+    private static clean(value: any, exclusions: string[], path: string[] = [], seen = new Set<any>(), operatorArray = false,
+        budget = new DataActivityBudget(256 * 1024), depth = 0): any {
+        budget.add(value, depth);
+        if (value === undefined) return null;
+        if (value === null || typeof value !== "object") return typeof value === "bigint" ? String(value) : value;
+        if (value instanceof Date) return new Date(value);
+        if (value._bsontype === "ObjectId" || value._bsontype === "ObjectID") return String(value);
+        if (seen.has(value)) throw new Error("Cyclic activity data.");
+        seen.add(value);
+        const result: any = Array.isArray(value) ? [] : Object.create(null);
+        for (const key in value) {
+            if (!Object.prototype.hasOwnProperty.call(value, key)) continue;
+            const child = value[key];
+            const nextPath = key === "$elemMatch" ? [...path, "*"] : key.startsWith("$") || operatorArray ? path : [...path, ...key.split(".")];
+            if (["$expr", "$where", "$function", "$accumulator"].includes(key)) { result[key] = "[omitted expression]"; continue; }
+            if (["__proto__", "prototype", "constructor"].includes(key) || this.excluded(nextPath, exclusions)) continue;
+            budget.add(key, depth + 1);
+            if (key === "$rename" && child && typeof child === "object") {
+                const rename: any = Object.create(null);
+                for (const from in child) {
+                    if (!Object.prototype.hasOwnProperty.call(child, from)) continue;
+                    const to = child[from];
+                    if (!this.excluded([...path, ...from.split(".")], exclusions) &&
+                        !this.excluded([...path, ...String(to).split(".")], exclusions)) {
+                        budget.check(to, depth + 1, new Set(), from);
+                        rename[from] = to;
+                    }
+                }
+                result[key] = rename;
+            } else result[key] = this.clean(child, exclusions, nextPath, seen, ["$or", "$and", "$nor"].includes(key), budget, depth + 1);
+        }
+        seen.delete(value);
+        return result;
+    }
+
+    private static recordName(value: any, fields: string[]) {
+        const parts = fields.map(field => get(value, field)).filter(value => ["string", "number", "boolean"].includes(typeof value))
+            .map(value => String(value).trim()).filter(Boolean);
+        return parts.length ? parts.join(" ") : undefined;
+    }
+
+    private static async identity(input: DataActivityWrite): Promise<DataActivityContext> {
+        const scoped = this.context.getStore() || {}, request = input.request || scoped.request;
+        const auth = request?.auth;
+        const base: DataActivityContext = {
+            ...(auth ? { actor: { type: "user" as const, id: auth.session.subject }, user: { id: auth.session.subject },
+                session: { id: auth.session.id, issuer: auth.session.issuer }, environment: auth.session.environment ?? undefined } : {}),
+            ...scoped,
+        };
+        const resolved = await this.config().resolveContext?.(request, base);
+        const context = { ...base, ...resolved };
+        // Explicit projection prevents even accidental resolver/request spreads from persisting secrets.
+        const identity = (value: any) => value?.id == null ? undefined : { id: String(value.id), ...(value.name == null ? {} : { name: String(value.name) }) };
+        const actor = context.actor || (context.apiKey ? { type: "apiKey", ...identity(context.apiKey) } :
+            context.user ? { type: "user", ...identity(context.user) } : { type: "unknown" });
+        const source = input.source || context.source || (request ? { type: "http" as const, name: request.method } : { type: "model" as const });
+        const fields: Record<string, unknown> = {};
+        const reserved = new Set(["_id", "__proto__", "prototype", "constructor", "fields", "target", "version", "eventId", "timestamp", "operationId", "actor", "action", "model", "collection", "connection", "recordId", "recordName", "previousRecordName", "changes", "truncation", "operation", "user", "apiKey", "session", "application", "tenant", "environment", "requestId", "source"]);
+        const fieldBudget = new DataActivityBudget(dataActivityLimits(this.config()).maxEventBytes);
+        for (const key of this.config().contextFields || []) {
+            if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || reserved.has(key) || this.excluded([key], [])) continue;
+            if (context.fields && Object.prototype.hasOwnProperty.call(context.fields, key)) {
+                fieldBudget.check(context.fields[key], 0, new Set(), key);
+                fields[key] = cloneDeep(context.fields[key]);
+            }
+        }
+        return {
+            fields,
+            target: context.target,
+            actor: { type: ["user", "apiKey", "system", "unknown"].includes(actor.type) ? actor.type as any : "unknown",
+                ...(actor.id == null ? {} : { id: String(actor.id) }), ...(actor.name == null ? {} : { name: String(actor.name) }) },
+            user: identity(context.user), apiKey: identity(context.apiKey),
+            session: context.session?.id == null ? undefined : { id: String(context.session.id), issuer: context.session.issuer },
+            application: context.application, tenant: context.tenant, environment: context.environment,
+            requestId: context.requestId, operationId: context.operationId,
+            source: source && { type: source.type, name: source.name, scope: source.scope },
+        };
+    }
+
+    private static async report(target: Target | undefined, stage: string) {
+        // Never forward raw driver errors: they can contain the document or credentials.
+        await this.context.run({ ...this.context.getStore(), internal: true }, async () => {
+            try {
+                await ErrorHandler.report(new Error("DataActivity capture failed."), { source: "dataActivity", metadata: {
+                    stage, collection: target?.collection, connection: target?.connection,
+                } });
+            } catch { /* Reporting must not change a successful business write. */ }
+        });
+    }
+
+    private static async append(target: Target, input: DataActivityWrite, identity: DataActivityContext, data: Partial<DataActivityRecord>) {
+        const { fields, ...metadata } = identity;
+        const event: DataActivityRecord = {
+            ...fields, ...metadata, version: 1, eventId: randomUUID(), timestamp: new Date(),
+            target: identity.target || target.options.target || "user",
+            operationId: input.operationId || identity.operationId || randomUUID(), actor: identity.actor || { type: "unknown" },
+            action: "operation", model: target.model, collection: target.collection, connection: target.connection,
+            ...data,
+        };
+        const maxBytes = dataActivityLimits(target.options).maxEventBytes;
+        try { new DataActivityBudget(maxBytes).check(event); }
+        catch (error) {
+            if (!(error instanceof DataActivityLimitError)) throw error;
+            const omitted = [...(event.truncation?.omitted || [])];
+            for (const key of ["changes", "recordName", "previousRecordName"] as const) {
+                if (event[key] !== undefined) { omitted.push(key); delete event[key]; }
+            }
+            if (event.operation) {
+                omitted.push("operation.filter");
+                event.operation.filter = null;
+                if (event.operation.update !== undefined) { omitted.push("operation.update"); delete event.operation.update; }
+            }
+            event.truncation = { reason: "eventLimit", omitted: [...new Set(omitted)] };
+            // Never write a record exceeding the budget, even with oversized custom identity metadata.
+            new DataActivityBudget(maxBytes).check(event);
+        }
+        await this.storeEvent(target, event);
+    }
+
+    private static async storeEvent(target: Target, event: DataActivityRecord) {
+        let parent = this.writes.getStore();
+        while (parent) {
+            if (!parent.closed && (parent.target.id() == null || (event.recordId != null && String(parent.target.id()) === event.recordId)) &&
+                parent.target.collection === target.collection && parent.target.connection === target.connection
+                && parent.target.primaryKey === target.primaryKey) {
+                parent.pending.push({ target, event });
+                return;
+            }
+            parent = parent.parent;
+        }
+        const config = this.config();
+        await this.context.run({ ...this.context.getStore(), internal: true }, async () => {
+            const store = await DBConnection.getDocumentStore(config.connection || target.connection);
+            await store.collection(config.collection || "data_activities").insertOne(event);
+        });
+    }
+
+    private static async flush(state: WriteScope, ownId?: any) {
+        for (const event of state.pending) {
+            if (ownId != null && event.event.recordId === String(ownId)) continue;
+            try { await this.storeEvent(event.target, event.event); }
+            catch { await this.report(event.target, "commit"); }
+        }
+    }
+
+    static async track<T>(input: DataActivityWrite, write: () => Promise<T>): Promise<T> {
+        if (this.context.getStore()?.internal) return write();
+        let target: Target;
+        try { target = this.target(input); }
+        catch { await this.report(undefined, "configuration"); return write(); }
+        const inherited = this.context.getStore();
+        const scoped: ContextScope = {
+            ...inherited, request: input.request || inherited?.request, source: input.source || inherited?.source,
+            operationId: input.operationId || inherited?.operationId,
+            requestId: inherited?.requestId,
+        };
+        const parent = this.writes.getStore();
+        const parentSnapshot = !parent?.closed ? parent?.snapshot : undefined;
+        if (parent) delete parent.snapshot;
+        if (!target.enabled && input.setting === undefined) return this.context.run(scoped, write);
+        scoped.operationId ||= randomUUID();
+        if (input.request) scoped.requestId ||= randomUUID();
+        const state: WriteScope = { target, parent: this.writes.getStore(), pending: [] };
+        const limits = dataActivityLimits(target.options), exclusions = target.options.excludeFields || [];
+        const policy = JSON.stringify([exclusions, limits.maxSnapshotBytes]);
+        // Consume once: subsequent siblings must observe the changes made by earlier writes.
+        let before: any, beforeExists = false, limited = false, identity: DataActivityContext = {}, capture = target.enabled;
+        if (capture) {
+            try {
+                if (!input.before && parentSnapshot && target.id() != null && parentSnapshot.id === String(target.id())
+                    && state.parent!.target.collection === target.collection && state.parent!.target.connection === target.connection
+                    && state.parent!.target.primaryKey === target.primaryKey
+                    && parentSnapshot.policy === policy) {
+                    before = parentSnapshot.data;
+                    beforeExists = parentSnapshot.exists;
+                    limited = parentSnapshot.limited;
+                } else {
+                    let snapshot: { exists: boolean; data?: any; limited?: boolean };
+                    if (input.before) {
+                        const data = await input.before();
+                        snapshot = { exists: data != null, data };
+                    } else snapshot = await target.load(target.id());
+                    beforeExists = snapshot.exists;
+                    limited = !!snapshot.limited;
+                    try { before = limited ? undefined : this.clean(snapshot.data, exclusions, [], new Set(), false, new DataActivityBudget(limits.maxSnapshotBytes)); }
+                    catch (error) { if (!(error instanceof DataActivityLimitError)) throw error; limited = true; }
+                }
+                identity = await this.context.run(scoped, () => this.identity(input));
+                if (target.id() != null) state.snapshot = { id: String(target.id()), data: before, exists: beforeExists, limited, policy };
+            } catch { capture = false; await this.report(target, "prepare"); }
+        }
+        let result: T;
+        try { result = await this.context.run(scoped, () => this.writes.run(state, write)); }
+        catch (error) { state.closed = true; delete state.snapshot; await this.flush(state); throw error; }
+        state.closed = true;
+        delete state.snapshot;
+        const id = target.id() ?? (result as any)?.[target.primaryKey];
+        if (!capture) {
+            await this.flush(state, target.enabled ? undefined : id);
+            return result;
+        }
+        let logged = false;
+        if (capture) {
+            try {
+                if (id == null) throw new Error("Missing activity record ID.");
+                const afterSnapshot = await target.load(id), after = afterSnapshot.data;
+                // Missing/no-op writes and unsuccessful custom delete handlers are not changes.
+                if (input.action === "save" && !afterSnapshot.exists) { await this.flush(state); return result; }
+                if (input.action === "delete" && (!beforeExists || afterSnapshot.exists)) { await this.flush(state, id); return result; }
+                limited ||= !!afterSnapshot.limited;
+                let newData: any;
+                try { newData = afterSnapshot.limited ? undefined : this.clean(after, exclusions, [], new Set(), false, new DataActivityBudget(limits.maxSnapshotBytes)); }
+                catch (error) { if (!(error instanceof DataActivityLimitError)) throw error; limited = true; }
+                const oldData = before;
+                const action = !beforeExists ? "create" : !afterSnapshot.exists ? "delete" : "update";
+                let changes: DataActivityRecord["changes"], truncation: DataActivityRecord["truncation"];
+                if (limited) truncation = { reason: "snapshotLimit", omitted: ["changes", "recordName", "previousRecordName"] };
+                else if (action === "update") {
+                    try { changes = dataActivityChanges(oldData, newData, Math.max(1, target.options.textDiffThreshold ?? 1024), limits.maxChanges, limits.maxTextDiffLength); }
+                    catch (error) {
+                        if (!(error instanceof DataActivityLimitError)) throw error;
+                        truncation = { reason: "changesLimit", omitted: ["changes"] };
+                    }
+                }
+                if (changes && !changes.length) { await this.flush(state, id); return result; }
+                const recordName = limited ? undefined : this.recordName(action === "delete" ? oldData : newData, target.options.nameFields || []);
+                const oldName = limited ? undefined : this.recordName(oldData, target.options.nameFields || []);
+                await this.append(target, input, identity, { action, recordId: String(id), recordName,
+                    ...(action === "update" && oldName !== recordName ? { previousRecordName: oldName } : {}),
+                    ...(changes ? { changes } : {}), ...(truncation ? { truncation } : {}) });
+                logged = true;
+            } catch { await this.report(target, "commit"); }
+        }
+        await this.flush(state, logged ? id : undefined);
+        return result;
+    }
+
+    static async operation<T>(input: DataActivityWrite, method: string, filter: any, update: any, write: () => Promise<T>): Promise<T> {
+        if (this.context.getStore()?.internal) return write();
+        const parent = this.writes.getStore();
+        if (parent) delete parent.snapshot;
+        let target: Target;
+        try { target = this.target(input); }
+        catch { await this.report(undefined, "configuration"); return write(); }
+        if (!target.enabled) return write();
+        let identity: DataActivityContext | undefined, cleanFilter: any, cleanUpdate: any, truncation: DataActivityRecord["truncation"];
+        try {
+            identity = await this.identity(input);
+            const exclusions = target.options.excludeFields || [];
+            const budget = new DataActivityBudget(dataActivityLimits(target.options).maxSnapshotBytes);
+            cleanFilter = method.startsWith("query.") ? {
+                database: filter.database,
+                query: filter.query.filter((clause: any) => typeof clause.column === "string" && !this.excluded(clause.column.split("."), exclusions))
+                    .map((clause: any) => ({ type: clause.type, column: clause.column, operator: clause.operator,
+                        value: this.clean(clause.value, exclusions, clause.column.split("."), new Set(), false, budget) })),
+            } : this.clean(filter, exclusions, [], new Set(), false, budget);
+            cleanUpdate = update === undefined ? undefined : this.clean(update, exclusions, [], new Set(), Array.isArray(update), budget);
+        } catch (error) {
+            if (identity && error instanceof DataActivityLimitError) {
+                cleanFilter = null;
+                cleanUpdate = undefined;
+                truncation = { reason: "snapshotLimit", omitted: ["operation.filter", "operation.update"] };
+            } else { identity = undefined; await this.report(target, "prepare"); }
+        }
+        const result: any = await write();
+        if (identity) {
+            try {
+                const summary: Record<string, any> = {};
+                if (method === "findOneAndUpdate" || method === "updateReturning") summary.matched = result != null;
+                else for (const key of ["acknowledged", "insertedCount", "matchedCount", "modifiedCount", "deletedCount", "upsertedCount"]) {
+                    if (typeof result?.[key] === "number" || typeof result?.[key] === "boolean") summary[key] = result[key];
+                }
+                const id = method === "findOneAndUpdate" || method === "updateReturning" ? result?.[target.primaryKey] : result?.upsertedId ?? target.id();
+                await this.append(target, input, identity, { action: "operation", ...(id == null ? {} : { recordId: String(id) }),
+                    operation: { method, filter: cleanFilter, ...(cleanUpdate === undefined ? {} : { update: cleanUpdate }), result: summary },
+                    ...(truncation ? { truncation } : {}) });
+            } catch { await this.report(target, "commit"); }
+        }
+        return result;
+    }
+}

@@ -138,6 +138,7 @@ declare class RouterFacade {
      */
     handleRequest(req: null | IncomingMessage, res: null | ServerResponse, options?: any): Promise<any>;
     private handleRequestScoped;
+    private handleActivityRequest;
     handleMiddleware(route: RouteObject, request: Request, response: Response): Promise<void>;
     /**
      * Runs registered kernel middleware outside a regular route definition.

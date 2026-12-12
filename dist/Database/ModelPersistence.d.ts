@@ -1,3 +1,4 @@
+import type { DataActivityWrite } from "../DataActivity/DataActivityTypes";
 import type { Request } from "../Router/Request";
 export type PersistenceModel = new (...args: any[]) => any;
 export type PersistenceContext = {
@@ -13,6 +14,7 @@ export type PersistenceContext = {
     conditions: Record<string, any>;
     state: Map<unknown, any>;
     validate?: () => Promise<void>;
+    activity?: DataActivityWrite;
 };
 export type PersistenceObserver = {
     matches(model: PersistenceModel): boolean;

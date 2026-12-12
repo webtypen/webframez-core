@@ -1,3 +1,4 @@
+import type { DataActivitySetting } from "../DataActivity/DataActivityTypes";
 import { QueryBuilder } from "./QueryBuilder";
 type ObjectIDType = {
     noExceptions?: Boolean;
@@ -11,6 +12,7 @@ export declare class Model {
     __table: string;
     __connection: string | undefined;
     __hidden: string[];
+    __dataActivity?: DataActivitySetting;
     __dependencies: any;
     __unmapped: string[];
     __unmappedSystem: string[];

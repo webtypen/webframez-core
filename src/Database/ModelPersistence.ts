@@ -1,3 +1,5 @@
+import { DataActivity } from "../DataActivity/DataActivity";
+import type { DataActivityWrite } from "../DataActivity/DataActivityTypes";
 import { AsyncLocalStorage } from "async_hooks";
 import { randomUUID } from "crypto";
 import cloneDeep from "lodash/cloneDeep";
@@ -19,6 +21,7 @@ export type PersistenceContext = {
     conditions: Record<string, any>;
     state: Map<unknown, any>;
     validate?: () => Promise<void>;
+    activity?: DataActivityWrite;
 };
 
 export type PersistenceObserver = {
@@ -105,7 +108,11 @@ export class ModelPersistence {
                 }
                 await this.validate(context);
                 context.phase = "write";
-                const result = await write(context);
+                const result = await DataActivity.track(context.activity ? { ...context.activity, operationId: context.activity.operationId || context.operationId } : {
+                    model: input.model, action: input.action, request: context.request,
+                    operationId: context.operationId, before: () => context.before,
+                    id: () => context.after?.[primaryKey] ?? context.before?.[primaryKey],
+                }, () => write(context));
                 context.phase = "committed";
                 persisted = true;
                 for (const observer of observers) await observer.committed(context);

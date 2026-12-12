@@ -1,3 +1,5 @@
+import { DataActivity } from "../DataActivity/DataActivity";
+import type { DataActivitySetting } from "../DataActivity/DataActivityTypes";
 import set from "lodash/set";
 import { ModelPersistence } from "./ModelPersistence";
 import { DBConnection } from "./DBConnection";
@@ -115,6 +117,7 @@ export class Model {
     __table: string = "";
     __connection: string | undefined = undefined;
     __hidden: string[] = [];
+    __dataActivity?: DataActivitySetting;
     __dependencies: any = {};
     __unmapped: string[] = [];
     __unmappedSystem: string[] = [
@@ -126,6 +129,7 @@ export class Model {
         "__is_deleted",
         "__hidden",
         "__dependencies",
+        "__dataActivity",
     ];
 
     static async objectId(val?: any, options?: ObjectIDType) {
@@ -144,7 +148,8 @@ export class Model {
     static async findOneAndUpdate(filter: Record<string, any>, update: Record<string, any>) {
         const model = new this();
         const store = await DBConnection.getDocumentStore(model.__connection);
-        const record = await store.collection(model.__table).findOneAndUpdate(filter, update, { returnDocument: "after" });
+        const record = await DataActivity.operation({ model, action: "save" }, "findOneAndUpdate", filter, update,
+            () => store.collection(model.__table).findOneAndUpdate(filter, update, { returnDocument: "after" }));
 
         return record ? DBConnection.mapDataToModel(this, record) : null;
     }
@@ -153,7 +158,8 @@ export class Model {
     static async updateManyWhere(filter: Record<string, any>, update: Record<string, any>, options?: any) {
         const model = new this();
         const store = await DBConnection.getDocumentStore(model.__connection);
-        return await store.collection(model.__table).updateMany(filter, update, options);
+        return DataActivity.operation({ model, action: "save" }, "updateManyWhere", filter, update,
+            () => store.collection(model.__table).updateMany(filter, update, options));
     }
 
     /**
@@ -338,27 +344,31 @@ export class Model {
                 return this;
             });
         }
-        let status = null;
-        if (this[this.__primaryKey] !== undefined && this[this.__primaryKey]) {
-            // Update
-            status = await DBConnection.execute({
-                type: "updateOne",
-                table: this.__table,
-                primaryKey: this.__primaryKey,
-                filter: { [this.__primaryKey]: this[this.__primaryKey] },
-                data: this.getModelData(),
-            }, this.__connection);
-        } else {
-            // Insert
-            status = await DBConnection.execute({
-                type: "insertOne",
-                table: this.__table,
-                primaryKey: this.__primaryKey,
-                data: this.getModelData(),
-            }, this.__connection);
-        }
+        let status: any = null;
+        await DataActivity.track({ model: this, action: "save",
+            id: () => this[this.__primaryKey] ?? status?.insertedId }, async () => {
+            if (this[this.__primaryKey] !== undefined && this[this.__primaryKey]) {
+                // Update
+                status = await DBConnection.execute({
+                    type: "updateOne",
+                    table: this.__table,
+                    primaryKey: this.__primaryKey,
+                    filter: { [this.__primaryKey]: this[this.__primaryKey] },
+                    data: this.getModelData(),
+                }, this.__connection);
+            } else {
+                // Insert
+                status = await DBConnection.execute({
+                    type: "insertOne",
+                    table: this.__table,
+                    primaryKey: this.__primaryKey,
+                    data: this.getModelData(),
+                }, this.__connection);
+            }
 
-        // onModelSave
+        });
+
+        // Keep driver mapping outside the committed write boundary.
         const driver = await DBConnection.getDriver(this.__connection);
         return driver.onModelSave(this, status);
     }
@@ -386,13 +396,15 @@ export class Model {
             throw new Error("Missing primary-key-value for update ...");
         }
 
-        await DBConnection.execute({
-            type: "updateOne",
-            table: this.__table,
-            primaryKey: this.__primaryKey,
-            filter: { [this.__primaryKey]: this[this.__primaryKey] },
-            data: updateData,
-        }, this.__connection);
+        await DataActivity.track({ model: this, action: "save" }, async () => {
+            await DBConnection.execute({
+                type: "updateOne",
+                table: this.__table,
+                primaryKey: this.__primaryKey,
+                filter: { [this.__primaryKey]: this[this.__primaryKey] },
+                data: updateData,
+            }, this.__connection);
+        });
     }
 
     /**
@@ -415,14 +427,16 @@ export class Model {
             return false;
         }
 
-        const queryBuilder = new QueryBuilder();
-        queryBuilder.setModelMapping(this);
-        queryBuilder.table(this.__table);
-        queryBuilder.where(this.__primaryKey, "=", this[this.__primaryKey]);
-        await queryBuilder.delete({ mode: "deleteOne" });
+        return DataActivity.track({ model: this, action: "delete" }, async () => {
+            const queryBuilder = new QueryBuilder();
+            queryBuilder.setModelMapping(this);
+            queryBuilder.table(this.__table);
+            queryBuilder.where(this.__primaryKey, "=", this[this.__primaryKey]);
+            await queryBuilder.delete({ mode: "deleteOne" });
 
-        this.__is_deleted = true;
+            this.__is_deleted = true;
 
-        return true;
+            return true;
+        });
     }
 }

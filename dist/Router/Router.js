@@ -13,6 +13,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.Router = void 0;
+const DataActivity_1 = require("../DataActivity/DataActivity");
 const Config_1 = require("../Config");
 const routing_1 = require("../routing");
 const http_1 = require("http");
@@ -477,7 +478,6 @@ class RouterFacade {
         });
     }
     handleRequestScoped(req, res, options) {
-        var _a;
         return __awaiter(this, void 0, void 0, function* () {
             const httpOperationId = WebframezHooks_1.WebframezHooks.createOperationId("http");
             const initialMethod = req && req.method
@@ -496,7 +496,6 @@ class RouterFacade {
                 });
             }
             let request;
-            let routeOperationId = null;
             try {
                 request = yield this.mapRequest(req, options);
             }
@@ -536,6 +535,13 @@ class RouterFacade {
                 }
                 return errorResult;
             }
+            return DataActivity_1.DataActivity.withRequest(request, () => DataActivity_1.DataActivity.withContext({ requestId: httpOperationId }, () => this.handleActivityRequest(request, res, httpOperationId)));
+        });
+    }
+    handleActivityRequest(request, res, httpOperationId) {
+        var _a;
+        return __awaiter(this, void 0, void 0, function* () {
+            let routeOperationId = null;
             const route = this.dissolve(request);
             const response = new Response_1.Response({ mode: this.mode });
             if (res) {
@@ -634,10 +640,10 @@ class RouterFacade {
                         }
                         return unknownMethodResult;
                     }
-                    result = yield controllerInstance[route.method_name].bind(controllerInstance)(request, response);
+                    result = yield DataActivity_1.DataActivity.withContext({ source: { type: "http", name: route.path } }, () => controllerInstance[route.method_name].bind(controllerInstance)(request, response));
                 }
                 else {
-                    result = yield route.component(request, response);
+                    result = yield DataActivity_1.DataActivity.withContext({ source: { type: "http", name: route.path } }, () => route.component(request, response));
                 }
                 const returnResult = this.handleReturn(request, response, result);
                 if (WebframezHooks_1.WebframezHooks.hasListeners("route.handler.end")) {

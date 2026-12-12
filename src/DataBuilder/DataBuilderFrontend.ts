@@ -25,7 +25,7 @@ export async function fieldsForFrontend(
 }
 
 export async function typeForFrontend(type: any, req: Request, structured = false) {
-    const { model: _model, ...publicType } = type;
+    const { model: _model, dataActivity: _activity, ...publicType } = type;
     type = publicType;
     const newData: any = {};
     if (structured) {
@@ -33,6 +33,7 @@ export async function typeForFrontend(type: any, req: Request, structured = fals
         for (const key of ["pageActions", "backLink", "allowDeletion"]) {
             if (typeof main[key] === "function") main[key] = await main[key](req);
         }
+        delete main.dataActivity;
         delete main.onSaveRedirect;
         delete main.onDeleteRedirect;
         return { ...type, forms: { main } };
@@ -45,6 +46,8 @@ export async function typeForFrontend(type: any, req: Request, structured = fals
 
                 if (newData?.forms) {
                     for (let form in newData.forms) {
+                        newData.forms[form] = { ...newData.forms[form] };
+                        delete newData.forms[form].dataActivity;
                         if (typeof newData.forms[form].pageActions === "function") {
                             newData.forms[form].pageActions = await newData.forms[form].pageActions(req);
                         }
