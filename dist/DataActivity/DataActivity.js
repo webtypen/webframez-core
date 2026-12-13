@@ -93,7 +93,7 @@ class DataActivity {
         return Config_1.Config.get("dataActivity") || {};
     }
     static target(input) {
-        var _a, _b, _c, _d, _e, _f, _g;
+        var _a, _b, _c, _d, _e, _f, _g, _h, _j;
         const model = typeof input.model === "function" ? new input.model() : input.model;
         const config = this.config(), modelOptions = options(model === null || model === void 0 ? void 0 : model.__dataActivity), override = options(input.setting);
         const resolved = Object.assign(Object.assign(Object.assign({}, config), modelOptions), override);
@@ -104,7 +104,8 @@ class DataActivity {
         const primaryKey = (_f = (_e = input.primaryKey) !== null && _e !== void 0 ? _e : model === null || model === void 0 ? void 0 : model.__primaryKey) !== null && _f !== void 0 ? _f : "_id";
         return {
             model: (_g = model === null || model === void 0 ? void 0 : model.constructor) === null || _g === void 0 ? void 0 : _g.name, collection, connection, primaryKey, options: resolved,
-            enabled: !!resolved.enabled && collection !== (config.collection || "data_activities") && collection !== "data_activities",
+            enabled: !!resolved.enabled && ((_h = config.shouldTrack) === null || _h === void 0 ? void 0 : _h.call(config, collection, input.source || ((_j = this.context.getStore()) === null || _j === void 0 ? void 0 : _j.source))) !== false
+                && collection !== (config.collection || "data_activities") && collection !== "data_activities",
             id: input.id || (() => model === null || model === void 0 ? void 0 : model[primaryKey]),
             load: (id) => __awaiter(this, void 0, void 0, function* () {
                 if (id == null)
@@ -240,7 +241,7 @@ class DataActivity {
         });
     }
     static append(target, input, identity, data) {
-        var _a;
+        var _a, _b, _c;
         return __awaiter(this, void 0, void 0, function* () {
             const { fields } = identity, metadata = __rest(identity, ["fields"]);
             const event = Object.assign(Object.assign(Object.assign(Object.assign({}, fields), metadata), { version: 1, eventId: (0, crypto_1.randomUUID)(), timestamp: new Date(), target: identity.target || target.options.target || "user", operationId: input.operationId || identity.operationId || (0, crypto_1.randomUUID)(), actor: identity.actor || { type: "unknown" }, action: "operation", model: target.model, collection: target.collection, connection: target.connection }), data);
@@ -270,7 +271,8 @@ class DataActivity {
                 // Never write a record exceeding the budget, even with oversized custom identity metadata.
                 new DataActivityLimits_1.DataActivityBudget(maxBytes).check(event);
             }
-            yield this.storeEvent(target, event);
+            if (((_c = (_b = target.options).shouldRecord) === null || _c === void 0 ? void 0 : _c.call(_b, event)) !== false)
+                yield this.storeEvent(target, event);
         });
     }
     static storeEvent(target, event) {

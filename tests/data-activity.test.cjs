@@ -960,3 +960,21 @@ test('tenant filtering without a projection reuses the form baseline', async t =
     assert.deepEqual(reads, ['p']);
     assert.deepEqual(events()[0].changes, [{ path: ['title'], kind: 'replace', before: 'old', after: 'new' }]);
 });
+
+test('capture policies skip snapshots or discard sanitized events without affecting writes', async t => {
+    const { Post, db, events, errors } = fixture(t, {
+        enabled: true,
+        shouldTrack: (collection, source) => !(collection === 'posts' && source?.name === 'heartbeat'),
+        shouldRecord: event => event.action !== 'update' || event.changes.some(change => change.path[0] !== 'seen'),
+    });
+    const row = await DataActivity.withContext({ source: { type: 'http', name: 'heartbeat' } },
+        () => Object.assign(new Post(), { title: 'First' }).save());
+    assert.equal(db().reads.size, 0);
+    await row.update({ seen: 1 });
+    assert.equal(db().table('posts')[0].seen, 1);
+    assert.equal(events().length, 0);
+    await row.update({ seen: 2, title: 'Second' });
+    assert.equal(events().length, 1);
+    assert.equal(events()[0].recordName, 'Second');
+    assert.deepEqual(errors, []);
+});

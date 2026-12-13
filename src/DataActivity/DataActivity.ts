@@ -20,7 +20,7 @@ type Target = {
     primaryKey: string;
     id: () => any;
     load: (id: any) => Promise<{ exists: boolean; data?: any; limited?: boolean }>;
-    options: DataActivityModelOptions;
+    options: DataActivityConfig;
     enabled: boolean;
 };
 
@@ -109,7 +109,8 @@ export class DataActivity {
         const primaryKey = input.primaryKey ?? model?.__primaryKey ?? "_id";
         return {
             model: model?.constructor?.name, collection, connection, primaryKey, options: resolved,
-            enabled: !!resolved.enabled && collection !== (config.collection || "data_activities") && collection !== "data_activities",
+            enabled: !!resolved.enabled && config.shouldTrack?.(collection, input.source || this.context.getStore()?.source) !== false
+                && collection !== (config.collection || "data_activities") && collection !== "data_activities",
             id: input.id || (() => model?.[primaryKey]),
             load: async id => {
                 if (id == null) return { exists: false };
@@ -270,7 +271,7 @@ export class DataActivity {
             // Never write a record exceeding the budget, even with oversized custom identity metadata.
             new DataActivityBudget(maxBytes).check(event);
         }
-        await this.storeEvent(target, event);
+        if (target.options.shouldRecord?.(event) !== false) await this.storeEvent(target, event);
     }
 
     private static async storeEvent(target: Target, event: DataActivityRecord) {
