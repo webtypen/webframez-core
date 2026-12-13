@@ -964,8 +964,8 @@ test('tenant filtering without a projection reuses the form baseline', async t =
 test('capture policies skip snapshots or discard sanitized events without affecting writes', async t => {
     const { Post, db, events, errors } = fixture(t, {
         enabled: true,
-        shouldTrack: (collection, source) => !(collection === 'posts' && source?.name === 'heartbeat'),
-        shouldRecord: event => event.action !== 'update' || event.changes.some(change => change.path[0] !== 'seen'),
+        shouldTrack: (collection, source, model) => model === Post && !(collection === 'posts' && source?.name === 'heartbeat'),
+        shouldRecord: (event, model) => model === Post && (event.action !== 'update' || event.changes.some(change => change.path[0] !== 'seen')),
     });
     const row = await DataActivity.withContext({ source: { type: 'http', name: 'heartbeat' } },
         () => Object.assign(new Post(), { title: 'First' }).save());

@@ -103,8 +103,8 @@ class DataActivity {
         const connection = (_d = (_c = input.connection) !== null && _c !== void 0 ? _c : model === null || model === void 0 ? void 0 : model.__connection) !== null && _d !== void 0 ? _d : Config_1.Config.get("database.defaultConnection");
         const primaryKey = (_f = (_e = input.primaryKey) !== null && _e !== void 0 ? _e : model === null || model === void 0 ? void 0 : model.__primaryKey) !== null && _f !== void 0 ? _f : "_id";
         return {
-            model: (_g = model === null || model === void 0 ? void 0 : model.constructor) === null || _g === void 0 ? void 0 : _g.name, collection, connection, primaryKey, options: resolved,
-            enabled: !!resolved.enabled && ((_h = config.shouldTrack) === null || _h === void 0 ? void 0 : _h.call(config, collection, input.source || ((_j = this.context.getStore()) === null || _j === void 0 ? void 0 : _j.source))) !== false
+            modelClass: model === null || model === void 0 ? void 0 : model.constructor, model: (_g = model === null || model === void 0 ? void 0 : model.constructor) === null || _g === void 0 ? void 0 : _g.name, collection, connection, primaryKey, options: resolved,
+            enabled: !!resolved.enabled && ((_h = config.shouldTrack) === null || _h === void 0 ? void 0 : _h.call(config, collection, input.source || ((_j = this.context.getStore()) === null || _j === void 0 ? void 0 : _j.source), model === null || model === void 0 ? void 0 : model.constructor)) !== false
                 && collection !== (config.collection || "data_activities") && collection !== "data_activities",
             id: input.id || (() => model === null || model === void 0 ? void 0 : model[primaryKey]),
             load: (id) => __awaiter(this, void 0, void 0, function* () {
@@ -271,7 +271,7 @@ class DataActivity {
                 // Never write a record exceeding the budget, even with oversized custom identity metadata.
                 new DataActivityLimits_1.DataActivityBudget(maxBytes).check(event);
             }
-            if (((_c = (_b = target.options).shouldRecord) === null || _c === void 0 ? void 0 : _c.call(_b, event)) !== false)
+            if (((_c = (_b = target.options).shouldRecord) === null || _c === void 0 ? void 0 : _c.call(_b, event, target.modelClass)) !== false)
                 yield this.storeEvent(target, event);
         });
     }

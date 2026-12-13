@@ -14,6 +14,7 @@ import { DataActivityBudget, DataActivityLimitError, dataActivityLimits } from "
 import type { DataActivityConfig, DataActivityContext, DataActivityModelOptions, DataActivityRecord, DataActivitySetting, DataActivityWrite } from "./DataActivityTypes";
 
 type Target = {
+    modelClass?: Function;
     model?: string;
     collection: string;
     connection?: string;
@@ -108,8 +109,8 @@ export class DataActivity {
         const connection = input.connection ?? model?.__connection ?? Config.get("database.defaultConnection");
         const primaryKey = input.primaryKey ?? model?.__primaryKey ?? "_id";
         return {
-            model: model?.constructor?.name, collection, connection, primaryKey, options: resolved,
-            enabled: !!resolved.enabled && config.shouldTrack?.(collection, input.source || this.context.getStore()?.source) !== false
+            modelClass: model?.constructor, model: model?.constructor?.name, collection, connection, primaryKey, options: resolved,
+            enabled: !!resolved.enabled && config.shouldTrack?.(collection, input.source || this.context.getStore()?.source, model?.constructor) !== false
                 && collection !== (config.collection || "data_activities") && collection !== "data_activities",
             id: input.id || (() => model?.[primaryKey]),
             load: async id => {
@@ -271,7 +272,7 @@ export class DataActivity {
             // Never write a record exceeding the budget, even with oversized custom identity metadata.
             new DataActivityBudget(maxBytes).check(event);
         }
-        if (target.options.shouldRecord?.(event) !== false) await this.storeEvent(target, event);
+        if (target.options.shouldRecord?.(event, target.modelClass) !== false) await this.storeEvent(target, event);
     }
 
     private static async storeEvent(target: Target, event: DataActivityRecord) {

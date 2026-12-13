@@ -3,6 +3,12 @@ export type ModelAiContext = {
     instructions?: string;
     botContext?: false | {
         instructions?: string;
+        /** Indexed date columns. Only registered, authorized bot sources are scheduled. */
+        relevance?: {
+            columns: readonly string[];
+            daysBefore?: number;
+            timeZone?: string;
+        };
     };
     /** Explicit opt-in for private per-record AI notes and ignore preferences. */
     recordContext?: boolean;

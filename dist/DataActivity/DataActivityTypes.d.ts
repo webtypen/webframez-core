@@ -92,9 +92,9 @@ export type DataActivityContext = DataActivityProvenance & {
 };
 export type DataActivityConfig = DataActivityModelOptions & {
     /** Return false to bypass capture before loading any snapshots. */
-    shouldTrack?: (collection: string, source?: DataActivitySource) => boolean;
+    shouldTrack?: (collection: string, source?: DataActivitySource, model?: Function) => boolean;
     /** Return false to discard a sanitized event before persistence. */
-    shouldRecord?: (event: DataActivityRecord) => boolean;
+    shouldRecord?: (event: DataActivityRecord, model?: Function) => boolean;
     contextFields?: string[];
     collection?: string;
     connection?: string;
