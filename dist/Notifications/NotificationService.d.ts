@@ -1,3 +1,4 @@
+import { type QueueJobNotificationData } from "../Queue/QueueJobNotification";
 import type { DatabaseId } from "../Database/DatabaseAdapter";
 import { Request } from "../Router/Request";
 import { Notification } from "./Notification";
@@ -186,6 +187,7 @@ declare class NotificationServiceFacade {
         view_status?: NotificationViewStatus;
         viewed_at?: Date | null;
     }): Promise<Notification>;
+    updateQueueJob(notification: Notification, patch: Partial<QueueJobNotificationData>): Promise<void>;
     setChangingStatus(notificationRef: Notification | DatabaseId | null, status: NotificationChangingStatus, error?: string | null): Promise<Notification>;
     loadNotifications(options: {
         target: string;

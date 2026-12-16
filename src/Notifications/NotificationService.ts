@@ -1,3 +1,4 @@
+import { QueueJobNotification, type QueueJobNotificationData } from "../Queue/QueueJobNotification";
 import type { DatabaseId } from "../Database/DatabaseAdapter";
 import { Request } from "../Router/Request";
 import { Notification } from "./Notification";
@@ -213,6 +214,7 @@ class NotificationServiceFacade {
             }
         }
 
+        this.registerType(QueueJobNotification.definition(Object.keys(this.targetRegistry)));
         if (Array.isArray(this.notificationsConfig.types)) {
             this.registerTypes(this.notificationsConfig.types);
         }
@@ -1043,6 +1045,19 @@ class NotificationServiceFacade {
         return notification;
     }
 
+    async updateQueueJob(notification: Notification, patch: Partial<QueueJobNotificationData>) {
+        if (notification.key !== QueueJobNotification.key || !notification.queue_job) {
+            throw new Error("Missing queue-job notification.");
+        }
+        const data = QueueJobNotification.merge(notification.queue_job, patch);
+        const updated_at = new Date();
+        // Keep read/view markers changed by the recipient during a long-running job.
+        await notification.update({ queue_job: data, updated_at });
+        notification.queue_job = data;
+        notification.updated_at = updated_at;
+        await this.changed("updated", notification);
+    }
+
     async setChangingStatus(
         notificationRef: Notification | DatabaseId | null,
         status: NotificationChangingStatus,
@@ -1062,7 +1077,17 @@ class NotificationServiceFacade {
             notification.viewed_at = null;
             notification.show_at = new Date();
         }
-        await notification.save();
+        if (notification.key === QueueJobNotification.key) {
+            if (status === "error") notification.changing_error = QueueJobNotification.failure;
+            await notification.update({
+                changing_status: status, changing_error: notification.changing_error, updated_at: new Date(),
+                ...(status === "success" || status === "error" ? {
+                    read_status: "unread", read_at: null, view_status: "unviewed", viewed_at: null, show_at: notification.show_at,
+                } : {}),
+            });
+        } else {
+            await notification.save();
+        }
         await this.changed("status", notification);
         return notification;
     }

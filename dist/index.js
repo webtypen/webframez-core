@@ -56,6 +56,7 @@ __exportStar(require("./Queue/BaseQueueJob"), exports);
 __exportStar(require("./Queue/QueueRetryPolicy"), exports);
 __exportStar(require("./Queue/QueueRetryLimitError"), exports);
 __exportStar(require("./Queue/QueueJob"), exports);
+__exportStar(require("./Queue/QueueJobNotification"), exports);
 __exportStar(require("./Queue/QueueJobsRegisty"), exports);
 __exportStar(require("./Backup/BackupManager"), exports);
 __exportStar(require("./Backup/BackupOutputDrivers"), exports);

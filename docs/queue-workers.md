@@ -146,3 +146,35 @@ restore it for handlers and retry-exhaustion callbacks. Child jobs inherit it.
 field from client payloads or treat it as authorization: reload the referenced
 account and current permissions before protected effects. Raw database inserts
 must explicitly capture the context when used instead of the queue APIs.
+
+## Private job progress
+
+Initialize notifications in the API and worker, and register the handler with the queue as usual.
+Use server-authorized recipient IDs. Pass only public text and counters to the notification.
+
+```ts
+class ReportJob extends BaseQueueJob {
+    static notification = { title: "Bericht", detail: { title: "Bericht erstellen", variant: "report" } };
+
+    async handle(job: QueueJob) {
+        for (const id of job.ids) {
+            await writeReport(id);
+            await this.incrementProgress(job);
+        }
+        await this.setNotification(job, { description: "Berichte erstellt" });
+    }
+}
+
+await ReportJob.createWithNotification({ ids }, {
+    target: "user", target_id: user._id, progress: { current: 0, total: ids.length },
+    detail: { fields: [{ label: "Zeitraum", value: "Mai" }] },
+});
+```
+
+Per-run options override class defaults. Use a positive integer total and await updates in order.
+Omit progress for an unknown total or call `await this.setProgress(job, current, total, patch)`
+to initialize it or resume from a checkpoint. Pass an optional presentation patch as the third
+argument of `incrementProgress(job, 1, patch)`. The worker manages pending, running, retry and
+terminal states. The built-in `queue.job` inbox type skips outbound channels, stores no job
+payload, and emits standard target-scoped invalidations. Use `baseData` for trusted scope fields.
+The Native Design Suite bell and list open the detail modal automatically.

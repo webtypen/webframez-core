@@ -1,3 +1,4 @@
+import { QueueJobNotification } from "../Queue/QueueJobNotification";
 import { QueueExecutionContext } from "../Queue/QueueExecutionContext";
 import fs from "fs";
 import { QueueHandoff } from "../Queue/QueueHandoff";
@@ -786,22 +787,7 @@ export class QueueWorkerCommand extends ConsoleCommand {
                         QueueRetryPolicy.assertCanRun(retryPolicy, job, previousAttempts, startedAt);
 
                         if (job.notification_queue_job) {
-                            if (!job._notification) {
-                                throw new Error(`Notification queue-job '${job._id.toString()}' has no _notification reference.`);
-                            }
-                            jobNotification = await NotificationService.getNotification(job._notification);
-                            const targetContext = await NotificationService.resolveTarget({
-                                target: jobNotification.target as string,
-                                target_id: jobNotification.target_id as any,
-                            });
-                            if (!targetContext?.targetModel) {
-                                throw new Error(
-                                    `Notification queue-job '${job._id.toString()}' references a missing target.`,
-                                );
-                            }
-                            NotificationService.attachTargetModel(jobNotification, targetContext.targetModel);
-                            job.notification = jobNotification;
-                            await NotificationService.setChangingStatus(jobNotification, "running");
+                            jobNotification = await QueueJobNotification.start(job);
                         }
 
                         if (!jobType) {
@@ -951,7 +937,7 @@ export class QueueWorkerCommand extends ConsoleCommand {
                             try {
                                 const notificationFound = await NotificationService.setQueueJobFailureStatus(
                                     job._notification,
-                                    errorMessage,
+                                    job.notification_key === QueueJobNotification.key ? QueueJobNotification.failure : errorMessage,
                                 );
                                 if (!notificationFound) {
                                     throw new Error(

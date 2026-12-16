@@ -13,6 +13,8 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.BaseQueueJob = void 0;
+const NotificationService_1 = require("../Notifications/NotificationService");
+const QueueJobNotification_1 = require("./QueueJobNotification");
 const moment_1 = __importDefault(require("moment"));
 const QueueJob_1 = require("./QueueJob");
 class BaseQueueJob {
@@ -48,6 +50,52 @@ class BaseQueueJob {
             }
             yield job.save();
             return job;
+        });
+    }
+    static createWithNotification(props, options) {
+        return __awaiter(this, void 0, void 0, function* () {
+            const queue_job = QueueJobNotification_1.QueueJobNotification.merge(this.notification || {}, options);
+            const job = yield this.create(Object.assign(Object.assign({}, props), { status: "initializing", notification_queue_job: true, notification_key: QueueJobNotification_1.QueueJobNotification.key }));
+            let entry;
+            try {
+                // Operational inbox updates must not trigger outbound mail or push channels.
+                entry = yield NotificationService_1.NotificationService.create(QueueJobNotification_1.QueueJobNotification.key, {}, Object.assign(Object.assign({}, options), { baseData: Object.assign(Object.assign({}, options.baseData), { _queue_job: job._id, queue_job, output_channels_finished_at: new Date() }) }));
+                if (!entry)
+                    throw new Error("Missing queue-job notification.");
+                job._notification = entry._id;
+                job.status = "pending";
+                yield job.save();
+                return job;
+            }
+            catch (error) {
+                job.status = "failed";
+                job.ended_at = new Date();
+                yield job.save();
+                if (entry)
+                    yield NotificationService_1.NotificationService.setChangingStatus(entry, "error");
+                throw error;
+            }
+        });
+    }
+    setNotification(job, patch) {
+        return __awaiter(this, void 0, void 0, function* () {
+            if (!job.notification)
+                throw new Error("Use createWithNotification to report progress.");
+            yield NotificationService_1.NotificationService.updateQueueJob(job.notification, patch);
+        });
+    }
+    setProgress(job, current, total, patch = {}) {
+        return __awaiter(this, void 0, void 0, function* () {
+            yield this.setNotification(job, Object.assign(Object.assign({}, patch), { progress: { current, total } }));
+        });
+    }
+    incrementProgress(job, amount = 1, patch = {}) {
+        var _a, _b;
+        return __awaiter(this, void 0, void 0, function* () {
+            const progress = (_b = (_a = job.notification) === null || _a === void 0 ? void 0 : _a.queue_job) === null || _b === void 0 ? void 0 : _b.progress;
+            if (!progress)
+                throw new Error("Initialize progress with a total before incrementing.");
+            yield this.setProgress(job, progress.current + amount, progress.total, patch);
         });
     }
     log(...args) {

@@ -1,8 +1,11 @@
+import { NotificationService } from "../Notifications/NotificationService";
+import { QueueJobNotification, type QueueJobNotificationData, type QueueJobNotificationOptions } from "./QueueJobNotification";
 import moment from "moment";
 import { QueueJob } from "./QueueJob";
 import type { QueueRetryOptions } from "./QueueRetryPolicy";
 
 export class BaseQueueJob {
+    static notification?: QueueJobNotificationData;
     static retry?: Partial<QueueRetryOptions>;
     /** @deprecated Previously unused. Configure static retry or queue.jobs instead. */
     attempts: number = 3;
@@ -32,6 +35,48 @@ export class BaseQueueJob {
         }
         await job.save();
         return job;
+    }
+
+    static async createWithNotification(props: Record<string, unknown>, options: QueueJobNotificationOptions) {
+        const queue_job = QueueJobNotification.merge(this.notification || {}, options);
+        const job = await this.create({ ...props, status: "initializing", notification_queue_job: true, notification_key: QueueJobNotification.key });
+        let entry;
+        try {
+            // Operational inbox updates must not trigger outbound mail or push channels.
+            entry = await NotificationService.create(QueueJobNotification.key, {}, {
+                ...options,
+                baseData: {
+                    ...options.baseData, _queue_job: job._id, queue_job,
+                    output_channels_finished_at: new Date(),
+                },
+            });
+            if (!entry) throw new Error("Missing queue-job notification.");
+            job._notification = entry._id;
+            job.status = "pending";
+            await job.save();
+            return job;
+        } catch (error) {
+            job.status = "failed";
+            job.ended_at = new Date();
+            await job.save();
+            if (entry) await NotificationService.setChangingStatus(entry, "error");
+            throw error;
+        }
+    }
+
+    async setNotification(job: QueueJob, patch: Partial<QueueJobNotificationData>) {
+        if (!job.notification) throw new Error("Use createWithNotification to report progress.");
+        await NotificationService.updateQueueJob(job.notification, patch);
+    }
+
+    async setProgress(job: QueueJob, current: number, total: number, patch: Partial<QueueJobNotificationData> = {}) {
+        await this.setNotification(job, { ...patch, progress: { current, total } });
+    }
+
+    async incrementProgress(job: QueueJob, amount = 1, patch: Partial<QueueJobNotificationData> = {}) {
+        const progress = job.notification?.queue_job?.progress;
+        if (!progress) throw new Error("Initialize progress with a total before incrementing.");
+        await this.setProgress(job, progress.current + amount, progress.total, patch);
     }
 
     log(...args: any) {

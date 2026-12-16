@@ -38,6 +38,7 @@ export * from "./Queue/BaseQueueJob";
 export * from "./Queue/QueueRetryPolicy";
 export * from "./Queue/QueueRetryLimitError";
 export * from "./Queue/QueueJob";
+export * from "./Queue/QueueJobNotification";
 export * from "./Queue/QueueJobsRegisty";
 export * from "./Backup/BackupManager";
 export * from "./Backup/BackupOutputDrivers";

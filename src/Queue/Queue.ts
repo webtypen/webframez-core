@@ -1,3 +1,5 @@
+import { NotificationService } from "../Notifications/NotificationService";
+import { QueueJobNotification } from "./QueueJobNotification";
 import { QueueHandoff } from "./QueueHandoff";
 import { QueueWorkerCapacity } from "./QueueWorkerCapacity";
 import { QueueExecutionContext } from "./QueueExecutionContext";
@@ -164,6 +166,7 @@ export class Queue {
                 policy = QueueRetryPolicy.resolve(job.jobclass, Handler, runtime);
                 if (job.retry_exhaustion_attempts) throw new QueueRetryLimitError("Retry exhaustion finalization pending.");
                 QueueRetryPolicy.assertCanRun(policy, job, previousAttempts, now);
+                if (job.notification_queue_job) await QueueJobNotification.start(job);
                 const result = await ErrorHandler.withContext({ scope: "job", operationId: token, source: "queue.embedded", job: { id: String(job._id), number: job.number, jobclass: job.jobclass, worker: this.worker, attempt: job.attempts_made } }, () => QueueExecutionContext.run(job.execution_context, () => handler.handle({ ...job, signal: controller.signal })));
                 const endedAt = new Date();
                 const handoff = result?.__queue_handoff === true;
@@ -172,6 +175,7 @@ export class Queue {
                 const retryAt = handoff ? endedAt : result?.__execute_again
                     ? QueueRetryPolicy.rescheduleAt(policy, job, job.attempts_made, result.__execute_again, endedAt)
                     : null;
+                if (job.notification_queue_job && job.notification) await NotificationService.setChangingStatus(job.notification, retryAt ? "pending" : "success");
                 await jobs.updateOne(filter, { $set: {
                     status: retryAt ? "pending" : "finished",
                     not_before: retryAt,
@@ -205,6 +209,14 @@ export class Queue {
                     }
                 }
                 await ErrorHandler.withContext({ operationId: token }, () => ErrorHandler.report(error, { scope: "job", source: "queue.embedded", job: { id: String(job._id), number: job.number, jobclass: job.jobclass, worker: this.worker, attempt: job.attempts_made, status: recovered ? "finished" : retryAt ? "pending" : "failed", retryAt: retryAt?.toISOString() || null } }));
+                if (job.notification_queue_job && job._notification) {
+                    try {
+                        await NotificationService.setChangingStatus(job.notification || job._notification,
+                            recovered ? "success" : retryAt ? "pending" : "error", QueueJobNotification.failure);
+                    } catch (notificationError) {
+                        await ErrorHandler.report(notificationError, { scope: "job", source: "queue.embedded.notification" });
+                    }
+                }
                 // Handler owns log redaction. Do not persist raw exception output or credentials here.
                 await jobs.updateOne(filter, { $set: {
                     status: recovered ? "finished" : retryAt ? "pending" : "failed",

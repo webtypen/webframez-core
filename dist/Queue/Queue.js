@@ -13,6 +13,8 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.Queue = void 0;
+const NotificationService_1 = require("../Notifications/NotificationService");
+const QueueJobNotification_1 = require("./QueueJobNotification");
 const QueueHandoff_1 = require("./QueueHandoff");
 const QueueWorkerCapacity_1 = require("./QueueWorkerCapacity");
 const QueueExecutionContext_1 = require("./QueueExecutionContext");
@@ -190,6 +192,8 @@ class Queue {
                     if (job.retry_exhaustion_attempts)
                         throw new QueueRetryLimitError_1.QueueRetryLimitError("Retry exhaustion finalization pending.");
                     QueueRetryPolicy_1.QueueRetryPolicy.assertCanRun(policy, job, previousAttempts, now);
+                    if (job.notification_queue_job)
+                        yield QueueJobNotification_1.QueueJobNotification.start(job);
                     const result = yield ErrorHandler_1.ErrorHandler.withContext({ scope: "job", operationId: token, source: "queue.embedded", job: { id: String(job._id), number: job.number, jobclass: job.jobclass, worker: this.worker, attempt: job.attempts_made } }, () => QueueExecutionContext_1.QueueExecutionContext.run(job.execution_context, () => handler.handle(Object.assign(Object.assign({}, job), { signal: controller.signal }))));
                     const endedAt = new Date();
                     const handoff = (result === null || result === void 0 ? void 0 : result.__queue_handoff) === true;
@@ -200,6 +204,8 @@ class Queue {
                     const retryAt = handoff ? endedAt : (result === null || result === void 0 ? void 0 : result.__execute_again)
                         ? QueueRetryPolicy_1.QueueRetryPolicy.rescheduleAt(policy, job, job.attempts_made, result.__execute_again, endedAt)
                         : null;
+                    if (job.notification_queue_job && job.notification)
+                        yield NotificationService_1.NotificationService.setChangingStatus(job.notification, retryAt ? "pending" : "success");
                     yield jobs.updateOne(filter, { $set: {
                             status: retryAt ? "pending" : "finished",
                             not_before: retryAt,
@@ -235,6 +241,14 @@ class Queue {
                         }
                     }
                     yield ErrorHandler_1.ErrorHandler.withContext({ operationId: token }, () => ErrorHandler_1.ErrorHandler.report(error, { scope: "job", source: "queue.embedded", job: { id: String(job._id), number: job.number, jobclass: job.jobclass, worker: this.worker, attempt: job.attempts_made, status: recovered ? "finished" : retryAt ? "pending" : "failed", retryAt: (retryAt === null || retryAt === void 0 ? void 0 : retryAt.toISOString()) || null } }));
+                    if (job.notification_queue_job && job._notification) {
+                        try {
+                            yield NotificationService_1.NotificationService.setChangingStatus(job.notification || job._notification, recovered ? "success" : retryAt ? "pending" : "error", QueueJobNotification_1.QueueJobNotification.failure);
+                        }
+                        catch (notificationError) {
+                            yield ErrorHandler_1.ErrorHandler.report(notificationError, { scope: "job", source: "queue.embedded.notification" });
+                        }
+                    }
                     // Handler owns log redaction. Do not persist raw exception output or credentials here.
                     yield jobs.updateOne(filter, { $set: {
                             status: recovered ? "finished" : retryAt ? "pending" : "failed",

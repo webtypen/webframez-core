@@ -21,6 +21,7 @@ var __rest = (this && this.__rest) || function (s, e) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.NotificationService = exports.NotificationTargetValidationError = exports.NotificationPayloadValidationError = void 0;
+const QueueJobNotification_1 = require("../Queue/QueueJobNotification");
 const Notification_1 = require("./Notification");
 const Config_1 = require("../Config");
 const DBConnection_1 = require("../Database/DBConnection");
@@ -115,6 +116,7 @@ class NotificationServiceFacade {
                 }
             }
         }
+        this.registerType(QueueJobNotification_1.QueueJobNotification.definition(Object.keys(this.targetRegistry)));
         if (Array.isArray(this.notificationsConfig.types)) {
             this.registerTypes(this.notificationsConfig.types);
         }
@@ -844,6 +846,20 @@ class NotificationServiceFacade {
             return notification;
         });
     }
+    updateQueueJob(notification, patch) {
+        return __awaiter(this, void 0, void 0, function* () {
+            if (notification.key !== QueueJobNotification_1.QueueJobNotification.key || !notification.queue_job) {
+                throw new Error("Missing queue-job notification.");
+            }
+            const data = QueueJobNotification_1.QueueJobNotification.merge(notification.queue_job, patch);
+            const updated_at = new Date();
+            // Keep read/view markers changed by the recipient during a long-running job.
+            yield notification.update({ queue_job: data, updated_at });
+            notification.queue_job = data;
+            notification.updated_at = updated_at;
+            yield this.changed("updated", notification);
+        });
+    }
     setChangingStatus(notificationRef, status, error) {
         var _a;
         return __awaiter(this, void 0, void 0, function* () {
@@ -860,7 +876,16 @@ class NotificationServiceFacade {
                 notification.viewed_at = null;
                 notification.show_at = new Date();
             }
-            yield notification.save();
+            if (notification.key === QueueJobNotification_1.QueueJobNotification.key) {
+                if (status === "error")
+                    notification.changing_error = QueueJobNotification_1.QueueJobNotification.failure;
+                yield notification.update(Object.assign({ changing_status: status, changing_error: notification.changing_error, updated_at: new Date() }, (status === "success" || status === "error" ? {
+                    read_status: "unread", read_at: null, view_status: "unviewed", viewed_at: null, show_at: notification.show_at,
+                } : {})));
+            }
+            else {
+                yield notification.save();
+            }
             yield this.changed("status", notification);
             return notification;
         });

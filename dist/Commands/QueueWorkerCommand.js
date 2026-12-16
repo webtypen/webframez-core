@@ -13,6 +13,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.QueueWorkerCommand = void 0;
+const QueueJobNotification_1 = require("../Queue/QueueJobNotification");
 const QueueExecutionContext_1 = require("../Queue/QueueExecutionContext");
 const fs_1 = __importDefault(require("fs"));
 const QueueHandoff_1 = require("../Queue/QueueHandoff");
@@ -691,20 +692,7 @@ class QueueWorkerCommand extends ConsoleCommand_1.ConsoleCommand {
                                 throw new QueueRetryLimitError_1.QueueRetryLimitError("Retry exhaustion finalization pending.");
                             QueueRetryPolicy_1.QueueRetryPolicy.assertCanRun(retryPolicy, job, previousAttempts, startedAt);
                             if (job.notification_queue_job) {
-                                if (!job._notification) {
-                                    throw new Error(`Notification queue-job '${job._id.toString()}' has no _notification reference.`);
-                                }
-                                jobNotification = yield NotificationService_1.NotificationService.getNotification(job._notification);
-                                const targetContext = yield NotificationService_1.NotificationService.resolveTarget({
-                                    target: jobNotification.target,
-                                    target_id: jobNotification.target_id,
-                                });
-                                if (!(targetContext === null || targetContext === void 0 ? void 0 : targetContext.targetModel)) {
-                                    throw new Error(`Notification queue-job '${job._id.toString()}' references a missing target.`);
-                                }
-                                NotificationService_1.NotificationService.attachTargetModel(jobNotification, targetContext.targetModel);
-                                job.notification = jobNotification;
-                                yield NotificationService_1.NotificationService.setChangingStatus(jobNotification, "running");
+                                jobNotification = yield QueueJobNotification_1.QueueJobNotification.start(job);
                             }
                             if (!jobType) {
                                 throw new Error(`QueueError: Invalid job-type ${job.jobclass}`);
@@ -841,7 +829,7 @@ class QueueWorkerCommand extends ConsoleCommand_1.ConsoleCommand {
                             }
                             if (!recovered && !retryAt && !notificationFailureStatusSaved && job.notification_queue_job && job._notification) {
                                 try {
-                                    const notificationFound = yield NotificationService_1.NotificationService.setQueueJobFailureStatus(job._notification, errorMessage);
+                                    const notificationFound = yield NotificationService_1.NotificationService.setQueueJobFailureStatus(job._notification, job.notification_key === QueueJobNotification_1.QueueJobNotification.key ? QueueJobNotification_1.QueueJobNotification.failure : errorMessage);
                                     if (!notificationFound) {
                                         throw new Error(`Notification queue-job '${job._id.toString()}' references a missing notification '${job._notification.toString()}'.`);
                                     }

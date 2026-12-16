@@ -1,6 +1,8 @@
+import { type QueueJobNotificationData, type QueueJobNotificationOptions } from "./QueueJobNotification";
 import { QueueJob } from "./QueueJob";
 import type { QueueRetryOptions } from "./QueueRetryPolicy";
 export declare class BaseQueueJob {
+    static notification?: QueueJobNotificationData;
     static retry?: Partial<QueueRetryOptions>;
     /** @deprecated Previously unused. Configure static retry or queue.jobs instead. */
     attempts: number;
@@ -10,6 +12,10 @@ export declare class BaseQueueJob {
     /** Called once on terminal budget exhaustion. Return "finished" if reconciliation resolved the job. */
     onRetryExhausted(job: any, error: Error): Promise<"finished" | void>;
     static create(props?: any): Promise<QueueJob>;
+    static createWithNotification(props: Record<string, unknown>, options: QueueJobNotificationOptions): Promise<QueueJob>;
+    setNotification(job: QueueJob, patch: Partial<QueueJobNotificationData>): Promise<void>;
+    setProgress(job: QueueJob, current: number, total: number, patch?: Partial<QueueJobNotificationData>): Promise<void>;
+    incrementProgress(job: QueueJob, amount?: number, patch?: Partial<QueueJobNotificationData>): Promise<void>;
     log(...args: any): this;
     /** Return only after persisting a resumable boundary during cooperative worker shutdown. */
     handoff(): {

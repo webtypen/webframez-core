@@ -1,3 +1,4 @@
+import type { QueueJobNotificationData } from "../Queue/QueueJobNotification";
 import type { DatabaseId } from "../Database/DatabaseAdapter";
 import { Model } from "../Database/Model";
 import type { NotificationChangingStatus, NotificationModes, NotificationReadStatus, NotificationViewStatus } from "./NotificationService";
@@ -9,6 +10,7 @@ export declare class Notification extends Model {
     mode?: NotificationModes;
     changing_status?: NotificationChangingStatus;
     changing_error?: string | null;
+    queue_job?: QueueJobNotificationData;
     _queue_job?: DatabaseId;
     _files?: DatabaseId[];
     read_status?: NotificationReadStatus;
