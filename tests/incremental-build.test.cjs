@@ -19,10 +19,21 @@ test("incremental build reuses compiler output, removes deleted files and preser
     await build();
     assert.match(await fs.readFile(path.join(root,"build","app.js"),"utf8"), /value = 1/);
     await build();
+    const cache = path.join(root, ".webframez-cache", "typescript");
+    const scope = path.join(cache, (await fs.readdir(cache))[0]);
+    const sentinel = path.join(scope, "sentinel");
+    await fs.writeFile(sentinel, "warm");
+    await fs.writeFile(path.join(root, "src", "added.ts"), "export const added = true;");
     await fs.rm(path.join(root,"src","removed.ts"));
     await fs.writeFile(path.join(root,"src","app.ts"), 'export const value: number = 2;');
     await build();
     await assert.rejects(fs.stat(path.join(root,"build","removed.js")), {code:"ENOENT"});
+    assert.equal(await fs.readFile(sentinel, "utf8"), "warm");
+    assert.match(await fs.readFile(path.join(root, "build", "added.js"), "utf8"), /added/);
+    await fs.rm(path.join(scope, "output", "added.js"));
+    await build();
+    await assert.rejects(fs.stat(sentinel), {code: "ENOENT"});
+    assert.match(await fs.readFile(path.join(root, "build", "added.js"), "utf8"), /added/);
     await fs.writeFile(path.join(root,"src","app.ts"), 'export const value: number = "invalid";');
     await assert.rejects(build(), /tsc exited/);
     assert.match(await fs.readFile(path.join(root,"build","app.js"),"utf8"), /value = 2/);
@@ -69,4 +80,30 @@ test("compact builds retain source files when the project lives inside the cache
     await fs.writeFile(path.join(root, "app.ts"), "export const value = 42;");
     await new BuildApplication(root, {build: {cacheDirectory: cache}}, {outDir: "dist"}).compile();
     assert.match(await fs.readFile(path.join(root, "dist/app.js"), "utf8"), /42/);
+});
+
+test("incremental builds revalidate dependency types and prune maps and declarations of removed modules", async t => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "core-dependency-"));
+    t.after(() => fs.rm(root, {recursive: true, force: true}));
+    await fs.mkdir(path.join(root, "node_modules", "contract"), {recursive: true});
+    await fs.mkdir(path.join(root, "src"));
+    await fs.writeFile(path.join(root, "tsconfig.json"), JSON.stringify({
+        compilerOptions: {types: [], rootDir: "src", module: "CommonJS", target: "ES2020", sourceMap: true,
+            skipLibCheck: true, declaration: true, declarationMap: true, outDir: "build"},
+        include: ["src/**/*.ts"],
+    }));
+    const types = path.join(root, "node_modules", "contract", "index.d.ts");
+    const source = path.join(root, "src", "previous.ts");
+    const current = path.join(root, "src", "current.ts");
+    const compile = () => new BuildApplication(root, {build:{cacheDirectory: ".webframez-cache"}}, {outDir: "build"}).compile();
+    await fs.writeFile(types, "export declare const value: number;");
+    await fs.writeFile(source, 'import {value} from "contract"; export const total: number = value;');
+    await compile();
+    await fs.rename(source, current);
+    await compile();
+    const expected = ["current.d.ts", "current.d.ts.map", "current.js", "current.js.map"];
+    assert.deepEqual((await fs.readdir(path.join(root, "build"))).sort(), expected);
+    await fs.writeFile(types, "export declare const value: string;");
+    await assert.rejects(compile(), /tsc exited/);
+    assert.deepEqual((await fs.readdir(path.join(root, "build"))).sort(), expected);
 });

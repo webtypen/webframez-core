@@ -33,12 +33,35 @@ function compile({ projectRoot, tsconfig, outDir, buildRoot, root, stagingDir })
         // Compact runners may place the source checkout inside the shared cache root.
         const generated = [outDir, buildRoot, inside(root, projectRoot) ? cache : root, parsed.options.outDir].filter(Boolean);
         const files = parsed.fileNames.filter((file) => !generated.some(directory => inside(directory, file)));
-        const key = node_crypto_1.default.createHash("sha256").update(JSON.stringify(["bounded-generated-imports-v1", files, parsed.options, ts.version])).digest("hex");
-        const previous = yield promises_1.default.readFile(node_path_1.default.join(cache, "key"), "utf8").catch(() => "");
-        if (previous !== key)
+        // With no explicit rootDir a change to the roots can move every emitted file.
+        const key = node_crypto_1.default.createHash("sha256").update(JSON.stringify([
+            "incremental-outputs-v2", parsed.options.rootDir ? undefined : files,
+            parsed.options, parsed.projectReferences, ts.version,
+        ])).digest("hex");
+        const manifest = node_path_1.default.join(cache, "outputs.json");
+        const outputs = new Map();
+        let reusable = false;
+        try {
+            const previous = JSON.parse(yield promises_1.default.readFile(manifest, "utf8"));
+            if (previous.key === key && node_fs_1.default.existsSync(node_path_1.default.join(cache, "build.tsbuildinfo"))) {
+                reusable = previous.outputs.length > 0 && previous.outputs.every(([relative, source]) => {
+                    const file = node_path_1.default.resolve(output, relative);
+                    if (!inside(output, file) || typeof source !== "string" || !node_fs_1.default.lstatSync(file).isFile())
+                        return false;
+                    outputs.set(file, source);
+                    return true;
+                });
+            }
+        }
+        catch (_c) {
+            // An incomplete cache is a miss. Never emit a partial release from it.
+        }
+        if (!reusable) {
+            outputs.clear();
             yield promises_1.default.rm(cache, { recursive: true, force: true });
+        }
         yield promises_1.default.mkdir(output, { recursive: true });
-        console.log(`[webframez] TypeScript cache: ${previous === key ? "reuse" : "cold"} (${files.length} source files)`);
+        console.log(`[webframez] TypeScript cache: ${reusable ? "reuse" : "cold"} (${files.length} source files)`);
         try {
             const options = Object.assign(Object.assign({}, parsed.options), { outDir: output, incremental: true, tsBuildInfoFile: node_path_1.default.join(cache, "build.tsbuildinfo") });
             const host = ts.createIncrementalCompilerHost(options);
@@ -57,7 +80,33 @@ function compile({ projectRoot, tsconfig, outDir, buildRoot, root, stagingDir })
                 console.error(ts.formatDiagnosticsWithColorAndContext(diagnostics, { getCanonicalFileName: (name) => name, getCurrentDirectory: () => projectRoot, getNewLine: () => "\n" }));
             if (diagnostics.some((entry) => entry.category === ts.DiagnosticCategory.Error))
                 throw new Error("tsc exited with code 1");
-            const emitted = builder.emit();
+            // An incremental emit leaves old JS, declarations and maps behind. Only
+            // publish outputs still owned by a source in this program, including imports.
+            const program = builder.getProgram();
+            const active = new Set();
+            for (const source of program.getSourceFiles()) {
+                if (!source.isDeclarationFile && !program.isSourceFileFromExternalLibrary(source))
+                    active.add(node_path_1.default.resolve(source.fileName));
+            }
+            for (const [file, source] of outputs) {
+                if (!active.has(source)) {
+                    yield promises_1.default.unlink(file);
+                    outputs.delete(file);
+                }
+            }
+            // Invalidate before changing output so an interrupted emit cannot be reused.
+            yield promises_1.default.rm(manifest, { force: true });
+            let cacheable = true;
+            const emitted = builder.emit(undefined, (file, text, bom, onError, sources, data) => {
+                const target = node_path_1.default.resolve(file);
+                if (inside(output, target)) {
+                    const source = (sources === null || sources === void 0 ? void 0 : sources.length) === 1 && node_path_1.default.resolve(sources[0].fileName);
+                    if (!source || !active.has(source))
+                        cacheable = false;
+                    outputs.set(target, source || "");
+                }
+                host.writeFile(file, text, bom, onError, sources, data);
+            });
             if ((_b = emitted.diagnostics) === null || _b === void 0 ? void 0 : _b.length) {
                 console.error(ts.formatDiagnosticsWithColorAndContext(emitted.diagnostics, { getCanonicalFileName: (name) => name, getCurrentDirectory: () => projectRoot, getNewLine: () => "\n" }));
                 if (emitted.diagnostics.some((entry) => entry.category === ts.DiagnosticCategory.Error))
@@ -65,8 +114,15 @@ function compile({ projectRoot, tsconfig, outDir, buildRoot, root, stagingDir })
             }
             if (emitted.emitSkipped)
                 throw new Error("tsc exited without emitting output");
-            yield promises_1.default.cp(output, stagingDir, { recursive: true, mode: node_fs_1.default.constants.COPYFILE_FICLONE });
-            yield promises_1.default.writeFile(node_path_1.default.join(cache, "key"), key);
+            yield promises_1.default.cp(output, stagingDir, {
+                recursive: true,
+                mode: node_fs_1.default.constants.COPYFILE_FICLONE,
+                filter: file => outputs.has(file) || node_fs_1.default.lstatSync(file).isDirectory(),
+            });
+            if (cacheable) {
+                const entries = Array.from(outputs, ([file, source]) => [node_path_1.default.relative(output, file), source]);
+                yield promises_1.default.writeFile(manifest, JSON.stringify({ key, outputs: entries }));
+            }
         }
         catch (error) {
             yield promises_1.default.rm(cache, { recursive: true, force: true });
