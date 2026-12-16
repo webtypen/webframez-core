@@ -30,3 +30,4 @@ __exportStar(require("./AuthResourceAccess"), exports);
 __exportStar(require("./ExternalOAuth/ExternalOAuthTypes"), exports);
 var ExternalOAuthApps_1 = require("./ExternalOAuth/ExternalOAuthApps");
 Object.defineProperty(exports, "ExternalOAuthApps", { enumerable: true, get: function () { return ExternalOAuthApps_1.ExternalOAuthApps; } });
+__exportStar(require("./PermissionResolver"), exports);

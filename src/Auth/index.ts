@@ -17,3 +17,5 @@ export * from "./AuthResourceAccess";
 
 export * from "./ExternalOAuth/ExternalOAuthTypes";
 export { ExternalOAuthApps } from "./ExternalOAuth/ExternalOAuthApps";
+
+export * from "./PermissionResolver";
