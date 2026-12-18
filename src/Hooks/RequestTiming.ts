@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from "async_hooks";
 import { performance } from "perf_hooks";
 import { WebframezHooks } from "./WebframezHooks";
 
-type Observer = (layer: 0 | 1, key: string, ms: number, failed: boolean, wait: number, queries: number) => void;
+type Observer = (layer: 0 | 1, key: string, ms: number, failed: boolean, wait: number, queries: number, completed: number) => void;
 
 type Durations = {
     observer?: Observer;
@@ -37,10 +37,11 @@ export function finishRequestTiming(failed: boolean, handlerFailed = failed) {
     if (!current || current.observer !== observer) return;
     current.observer = undefined;
     const end = performance.now();
+    const completed = Date.now();
     if (current.handlerStarted !== undefined) {
-        observer(1, current.handler!, end - current.handlerStarted, handlerFailed, 0, 0);
+        observer(1, current.handler!, end - current.handlerStarted, handlerFailed, 0, 0, completed);
     }
-    observer(0, "all", end - current.started, failed, current.database, current.queries);
+    observer(0, "all", end - current.started, failed, current.database, current.queries, completed);
 }
 
 export function withRequestTiming<T>(run: () => T): T {

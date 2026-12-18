@@ -28,10 +28,11 @@ function finishRequestTiming(failed, handlerFailed = failed) {
         return;
     current.observer = undefined;
     const end = perf_hooks_1.performance.now();
+    const completed = Date.now();
     if (current.handlerStarted !== undefined) {
-        observer(1, current.handler, end - current.handlerStarted, handlerFailed, 0, 0);
+        observer(1, current.handler, end - current.handlerStarted, handlerFailed, 0, 0, completed);
     }
-    observer(0, "all", end - current.started, failed, current.database, current.queries);
+    observer(0, "all", end - current.started, failed, current.database, current.queries, completed);
 }
 exports.finishRequestTiming = finishRequestTiming;
 function withRequestTiming(run) {

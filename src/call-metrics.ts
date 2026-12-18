@@ -80,16 +80,40 @@ export function startCallMetrics(options: CallMetricsOptions) {
         ids[layers.findIndex(name => name === layer)].set(key, index + 4);
     });
     const starts = new Map<string, { at: number; key: unknown }>();
-    const rows: number[][] = [];
-    let drops = 0,
-        gaps = 0,
-        overflow = 0,
-        busy = false,
-        closed = false;
     const count = (n: number) => Math.min(2147483647, n);
-    const record = (layer: number, key: unknown, ms: number, error: boolean, wait = 0, ops = 0) => {
+    const windowAt = (slot: number) => ({ slot, rows: [] as number[][], overflow: 0, samples: 0 });
+    let current = windowAt(Math.floor(Date.now() / period));
+    let pending: ReturnType<typeof windowAt> | undefined;
+    let drops = 0, gaps = 0;
+    let busy = false, requested = false, closed = false;
+
+    // Keep only the newest completed window. A late timer must never
+    // change the timestamp of a sample or replay an unbounded idle period.
+    function advance(slot: number) {
+        if (slot <= current.slot) return;
+        if (pending) {
+            gaps = count(gaps + 1);
+            drops = count(drops + pending.samples);
+        }
+        const skipped = slot - current.slot - 1;
+        if (skipped) {
+            gaps = count(gaps + skipped);
+            drops = count(drops + current.samples);
+        }
+        pending = skipped ? windowAt(slot - 1) : current;
+        current = windowAt(slot);
+    }
+
+    const record = (layer: number, key: unknown, ms: number, error: boolean, wait = 0, ops = 0, completed = Date.now()) => {
+        const slot = Math.floor(completed / period);
+        if (slot < current.slot) {
+            drops = count(drops + 1);
+            return;
+        }
+        advance(slot);
+        const { rows } = current;
         const id = typeof key === "string" && key.length <= 96 ? ids[layer].get(key) : undefined;
-        if (id === undefined) overflow = count(overflow + 1);
+        if (id === undefined) current.overflow = count(current.overflow + 1);
         const index = id ?? layer;
         let row = rows[index];
         if (!row) {
@@ -107,6 +131,7 @@ export function startCallMetrics(options: CallMetricsOptions) {
         row[3] += Math.round(wait * 1000);
         row[4] += ops;
         row[bucket]++;
+        current.samples++;
     };
     observeApiCalls((key, ms, error) => record(3, key, ms, error));
     observeRequests(record);
@@ -129,31 +154,43 @@ export function startCallMetrics(options: CallMetricsOptions) {
             })
         ),
     ];
-    let slot = Math.floor(Date.now() / period);
-    async function flush() {
-        if (closed || busy) return;
+    async function sendPending() {
         for (const [key, start] of starts)
             if (performance.now() - start.at > 3600000) {
                 starts.delete(key);
                 drops = count(drops + 1);
             }
-        const next = Math.floor(Date.now() / period);
-        if (next <= slot) return;
-        gaps = count(gaps + next - slot - 1);
+        const now = Math.floor(Date.now() / period);
+        advance(now);
+        if (!pending || now <= pending.slot) return;
+
+        const { slot, rows, overflow, samples } = pending;
+        pending = undefined;
         const batch = { v: 1, catalog: catalogHash, revision, slot, drops, gaps, overflow, rows: rows.filter(Boolean) };
-        slot = next;
-        rows.length = 0;
-        drops = gaps = overflow = 0;
+        drops = gaps = 0;
+        const body = JSON.stringify(batch);
+        if (body.length <= 16384 && ((await post(url, token, body)) || (!closed && (await post(url, token, body))))) return;
+        gaps = count(gaps + batch.gaps + 1);
+        drops = count(drops + batch.drops + samples);
+    }
+
+    async function flush() {
+        if (closed) return;
+        if (busy) {
+            requested = true;
+            return;
+        }
         busy = true;
         try {
-            const body = JSON.stringify(batch);
-            if (body.length <= 16384 && ((await post(url, token, body)) || (!closed && (await post(url, token, body))))) return;
-            gaps = count(gaps + batch.gaps + 1);
-            drops = count(drops + batch.drops + batch.rows.reduce((n, r) => n + r.slice(5).reduce((a, b) => a + b, 0), 0));
+            do {
+                requested = false;
+                await sendPending();
+            } while (requested && !closed);
         } finally {
             busy = false;
         }
     }
+
     let timer: NodeJS.Timeout;
     function schedule() {
         timer = setTimeout(
@@ -176,7 +213,8 @@ export function startCallMetrics(options: CallMetricsOptions) {
             observeApiCalls();
             observeRequests();
             starts.clear();
-            rows.length = 0;
+            current.rows.length = 0;
+            pending = undefined;
             active = false;
         },
     };

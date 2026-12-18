@@ -1,4 +1,4 @@
-type Observer = (layer: 0 | 1, key: string, ms: number, failed: boolean, wait: number, queries: number) => void;
+type Observer = (layer: 0 | 1, key: string, ms: number, failed: boolean, wait: number, queries: number, completed: number) => void;
 export declare function observeRequests(next?: Observer): void;
 export declare function startHandlerTiming(key: string): void;
 export declare function finishRequestTiming(failed: boolean, handlerFailed?: boolean): void;
