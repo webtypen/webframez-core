@@ -36,6 +36,11 @@ declare class WebframezHooksFacade {
     emit<TEventName extends WebframezHookEventName>(eventName: TEventName, context: Omit<Partial<WebframezOperationContext>, "operation" | "phase"> & {
         operationId: string;
     }): Promise<void>;
+    /** Internal router fast path. Public emit always returns a Promise. */
+    dispatch<TEventName extends WebframezHookEventName>(eventName: TEventName, context: Omit<Partial<WebframezOperationContext>, "operation" | "phase"> & {
+        operationId: string;
+    }): void | Promise<void>;
+    private resume;
 }
 export declare const WebframezHooks: WebframezHooksFacade;
 export {};

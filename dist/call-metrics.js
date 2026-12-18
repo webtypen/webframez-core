@@ -15,6 +15,7 @@ const node_https_1 = require("node:https");
 const node_http_1 = require("node:http");
 const node_perf_hooks_1 = require("node:perf_hooks");
 const ApiTiming_1 = require("./Hooks/ApiTiming");
+const RequestTiming_1 = require("./Hooks/RequestTiming");
 const WebframezHooks_1 = require("./Hooks/WebframezHooks");
 var ApiTiming_2 = require("./Hooks/ApiTiming");
 Object.defineProperty(exports, "refineApiCall", { enumerable: true, get: function () { return ApiTiming_2.refineApiCall; } });
@@ -68,22 +69,28 @@ function startCallMetrics(options) {
         throw new Error("Invalid call metrics configuration");
     active = true;
     const catalogHash = (0, node_crypto_1.createHash)("sha256").update(JSON.stringify(catalog)).digest("hex");
-    const ids = new Map(catalog.map((k, i) => [k, i + 4]));
+    const ids = layers.map(() => new Map());
+    catalog.forEach((entry, index) => {
+        const [layer, key] = entry.split(":");
+        ids[layers.findIndex(name => name === layer)].set(key, index + 4);
+    });
     const starts = new Map();
-    const rows = new Map();
+    const rows = [];
     let drops = 0, gaps = 0, overflow = 0, busy = false, closed = false;
     const count = (n) => Math.min(2147483647, n);
     const record = (layer, key, ms, error, wait = 0, ops = 0) => {
-        const id = typeof key === "string" && key.length <= 96 ? ids.get(layers[layer] + ":" + key) : undefined;
+        const id = typeof key === "string" && key.length <= 96 ? ids[layer].get(key) : undefined;
         if (id === undefined)
             overflow = count(overflow + 1);
         const index = id !== null && id !== void 0 ? id : layer;
-        let row = rows.get(index);
+        let row = rows[index];
         if (!row) {
             row = [index, 0, 0, 0, 0, ...exports.upperMs.map(() => 0)];
-            rows.set(index, row);
+            rows[index] = row;
         }
-        const bucket = 5 + exports.upperMs.findIndex((limit) => ms <= limit);
+        let bucket = 5;
+        while (ms > exports.upperMs[bucket - 5])
+            bucket++;
         if (row[bucket] >= 2147483647) {
             drops = count(drops + 1);
             return;
@@ -95,29 +102,27 @@ function startCallMetrics(options) {
         row[bucket]++;
     };
     (0, ApiTiming_1.observeApiCalls)((key, ms, error) => record(3, key, ms, error));
-    const off = [];
-    for (const [i, name] of layers.slice(0, 3).entries()) {
-        const op = name;
-        off.push(WebframezHooks_1.WebframezHooks.on(`${op}.start`, ({ context: c }) => {
+    (0, RequestTiming_1.observeRequests)(record);
+    const off = [
+        WebframezHooks_1.WebframezHooks.on("queue.job.start", ({ context }) => {
             var _a;
             if (starts.size >= 4096) {
                 drops = count(drops + 1);
                 return;
             }
-            const key = (_a = c.attributes) === null || _a === void 0 ? void 0 : _a[i === 1 ? "webframez.route.handler" : "webframez.queue.job"];
-            starts.set(op + c.operationId, { at: node_perf_hooks_1.performance.now(), key: typeof key === "string" && key.length <= 96 ? key : null });
-        }));
-        for (const phase of ["end", "error"])
-            off.push(WebframezHooks_1.WebframezHooks.on(`${op}.${phase}`, ({ context: c }) => {
-                const key = op + c.operationId;
-                const start = starts.get(key);
-                if (!start)
-                    return;
-                starts.delete(key);
-                const a = c.attributes;
-                record(i, i === 0 ? "all" : start.key, node_perf_hooks_1.performance.now() - start.at, phase === "error" || Number(a === null || a === void 0 ? void 0 : a["http.response.status_code"]) >= 500, i === 0 ? Number((a === null || a === void 0 ? void 0 : a["webframez.database.duration_ms"]) || 0) : 0, i === 0 ? Number((a === null || a === void 0 ? void 0 : a["webframez.database.query_count"]) || 0) : 0);
-            }));
-    }
+            const key = (_a = context.attributes) === null || _a === void 0 ? void 0 : _a["webframez.queue.job"];
+            starts.set(context.operationId, { at: node_perf_hooks_1.performance.now(), key: typeof key === "string" && key.length <= 96 ? key : null });
+        }),
+        ...["end", "error"].map(phase => WebframezHooks_1.WebframezHooks.on(`queue.job.${phase}`, ({ context }) => {
+            var _a;
+            const start = starts.get(context.operationId);
+            if (!start)
+                return;
+            starts.delete(context.operationId);
+            const failed = phase === "error" || Number((_a = context.attributes) === null || _a === void 0 ? void 0 : _a["http.response.status_code"]) >= 500;
+            record(2, start.key, node_perf_hooks_1.performance.now() - start.at, failed);
+        })),
+    ];
     let slot = Math.floor(Date.now() / period);
     function flush() {
         return __awaiter(this, void 0, void 0, function* () {
@@ -132,9 +137,9 @@ function startCallMetrics(options) {
             if (next <= slot)
                 return;
             gaps = count(gaps + next - slot - 1);
-            const batch = { v: 1, catalog: catalogHash, revision, slot, drops, gaps, overflow, rows: [...rows.values()] };
+            const batch = { v: 1, catalog: catalogHash, revision, slot, drops, gaps, overflow, rows: rows.filter(Boolean) };
             slot = next;
-            rows.clear();
+            rows.length = 0;
             drops = gaps = overflow = 0;
             busy = true;
             try {
@@ -167,8 +172,9 @@ function startCallMetrics(options) {
             clearTimeout(timer);
             off.forEach((f) => f());
             (0, ApiTiming_1.observeApiCalls)();
+            (0, RequestTiming_1.observeRequests)();
             starts.clear();
-            rows.clear();
+            rows.length = 0;
             active = false;
         },
     };

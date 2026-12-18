@@ -1,14 +1,43 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.timingAttributes = exports.startTiming = exports.withRequestTiming = void 0;
+exports.timingAttributes = exports.startTiming = exports.withRequestTiming = exports.finishRequestTiming = exports.startHandlerTiming = exports.observeRequests = void 0;
 const async_hooks_1 = require("async_hooks");
 const perf_hooks_1 = require("perf_hooks");
 const WebframezHooks_1 = require("./WebframezHooks");
 const timings = new async_hooks_1.AsyncLocalStorage();
+let observer;
+function observeRequests(next) {
+    observer = next;
+}
+exports.observeRequests = observeRequests;
+function startHandlerTiming(key) {
+    if (!observer)
+        return;
+    const current = timings.getStore();
+    if (!current || current.observer !== observer)
+        return;
+    current.handler = key;
+    current.handlerStarted = perf_hooks_1.performance.now();
+}
+exports.startHandlerTiming = startHandlerTiming;
+function finishRequestTiming(failed, handlerFailed = failed) {
+    if (!observer)
+        return;
+    const current = timings.getStore();
+    if (!current || current.observer !== observer)
+        return;
+    current.observer = undefined;
+    const end = perf_hooks_1.performance.now();
+    if (current.handlerStarted !== undefined) {
+        observer(1, current.handler, end - current.handlerStarted, handlerFailed, 0, 0);
+    }
+    observer(0, "all", end - current.started, failed, current.database, current.queries);
+}
+exports.finishRequestTiming = finishRequestTiming;
 function withRequestTiming(run) {
-    if (!WebframezHooks_1.WebframezHooks.hasListeners("http.request.end") && !WebframezHooks_1.WebframezHooks.hasListeners("http.request.error"))
+    if (!observer && !WebframezHooks_1.WebframezHooks.hasListeners("http.request.end") && !WebframezHooks_1.WebframezHooks.hasListeners("http.request.error"))
         return run();
-    return timings.run({ started: perf_hooks_1.performance.now(), route: 0, middleware: 0, database: 0, queries: 0 }, run);
+    return timings.run({ observer, started: perf_hooks_1.performance.now(), route: 0, middleware: 0, database: 0, queries: 0 }, run);
 }
 exports.withRequestTiming = withRequestTiming;
 function startTiming(phase) {

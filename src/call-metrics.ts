@@ -3,7 +3,8 @@ import { request } from "node:https";
 import { request as localRequest } from "node:http";
 import { performance } from "node:perf_hooks";
 import { observeApiCalls } from "./Hooks/ApiTiming";
-import { WebframezHooks, WebframezHookOperation } from "./Hooks/WebframezHooks";
+import { observeRequests } from "./Hooks/RequestTiming";
+import { WebframezHooks } from "./Hooks/WebframezHooks";
 
 export { refineApiCall } from "./Hooks/ApiTiming";
 
@@ -73,9 +74,13 @@ export function startCallMetrics(options: CallMetricsOptions) {
         throw new Error("Invalid call metrics configuration");
     active = true;
     const catalogHash = createHash("sha256").update(JSON.stringify(catalog)).digest("hex");
-    const ids = new Map(catalog.map((k, i) => [k, i + 4]));
+    const ids = layers.map(() => new Map<string, number>());
+    catalog.forEach((entry, index) => {
+        const [layer, key] = entry.split(":");
+        ids[layers.findIndex(name => name === layer)].set(key, index + 4);
+    });
     const starts = new Map<string, { at: number; key: unknown }>();
-    const rows = new Map<number, number[]>();
+    const rows: number[][] = [];
     let drops = 0,
         gaps = 0,
         overflow = 0,
@@ -83,15 +88,16 @@ export function startCallMetrics(options: CallMetricsOptions) {
         closed = false;
     const count = (n: number) => Math.min(2147483647, n);
     const record = (layer: number, key: unknown, ms: number, error: boolean, wait = 0, ops = 0) => {
-        const id = typeof key === "string" && key.length <= 96 ? ids.get(layers[layer] + ":" + key) : undefined;
+        const id = typeof key === "string" && key.length <= 96 ? ids[layer].get(key) : undefined;
         if (id === undefined) overflow = count(overflow + 1);
         const index = id ?? layer;
-        let row = rows.get(index);
+        let row = rows[index];
         if (!row) {
             row = [index, 0, 0, 0, 0, ...upperMs.map(() => 0)];
-            rows.set(index, row);
+            rows[index] = row;
         }
-        const bucket = 5 + upperMs.findIndex((limit) => ms <= limit);
+        let bucket = 5;
+        while (ms > upperMs[bucket - 5]) bucket++;
         if (row[bucket] >= 2147483647) {
             drops = count(drops + 1);
             return;
@@ -103,38 +109,26 @@ export function startCallMetrics(options: CallMetricsOptions) {
         row[bucket]++;
     };
     observeApiCalls((key, ms, error) => record(3, key, ms, error));
-    const off: Array<() => unknown> = [];
-    for (const [i, name] of layers.slice(0, 3).entries()) {
-        const op = name as WebframezHookOperation;
-        off.push(
-            WebframezHooks.on(`${op}.start`, ({ context: c }) => {
-                if (starts.size >= 4096) {
-                    drops = count(drops + 1);
-                    return;
-                }
-                const key = c.attributes?.[i === 1 ? "webframez.route.handler" : "webframez.queue.job"];
-                starts.set(op + c.operationId, { at: performance.now(), key: typeof key === "string" && key.length <= 96 ? key : null });
-            }),
-        );
-        for (const phase of ["end", "error"] as const)
-            off.push(
-                WebframezHooks.on(`${op}.${phase}`, ({ context: c }) => {
-                    const key = op + c.operationId;
-                    const start = starts.get(key);
-                    if (!start) return;
-                    starts.delete(key);
-                    const a = c.attributes;
-                    record(
-                        i,
-                        i === 0 ? "all" : start.key,
-                        performance.now() - start.at,
-                        phase === "error" || Number(a?.["http.response.status_code"]) >= 500,
-                        i === 0 ? Number(a?.["webframez.database.duration_ms"] || 0) : 0,
-                        i === 0 ? Number(a?.["webframez.database.query_count"] || 0) : 0,
-                    );
-                }),
-            );
-    }
+    observeRequests(record);
+    const off = [
+        WebframezHooks.on("queue.job.start", ({ context }) => {
+            if (starts.size >= 4096) {
+                drops = count(drops + 1);
+                return;
+            }
+            const key = context.attributes?.["webframez.queue.job"];
+            starts.set(context.operationId, { at: performance.now(), key: typeof key === "string" && key.length <= 96 ? key : null });
+        }),
+        ...(["end", "error"] as const).map(phase =>
+            WebframezHooks.on(`queue.job.${phase}`, ({ context }) => {
+                const start = starts.get(context.operationId);
+                if (!start) return;
+                starts.delete(context.operationId);
+                const failed = phase === "error" || Number(context.attributes?.["http.response.status_code"]) >= 500;
+                record(2, start.key, performance.now() - start.at, failed);
+            })
+        ),
+    ];
     let slot = Math.floor(Date.now() / period);
     async function flush() {
         if (closed || busy) return;
@@ -146,9 +140,9 @@ export function startCallMetrics(options: CallMetricsOptions) {
         const next = Math.floor(Date.now() / period);
         if (next <= slot) return;
         gaps = count(gaps + next - slot - 1);
-        const batch = { v: 1, catalog: catalogHash, revision, slot, drops, gaps, overflow, rows: [...rows.values()] };
+        const batch = { v: 1, catalog: catalogHash, revision, slot, drops, gaps, overflow, rows: rows.filter(Boolean) };
         slot = next;
-        rows.clear();
+        rows.length = 0;
         drops = gaps = overflow = 0;
         busy = true;
         try {
@@ -180,8 +174,9 @@ export function startCallMetrics(options: CallMetricsOptions) {
             clearTimeout(timer);
             off.forEach((f) => f());
             observeApiCalls();
+            observeRequests();
             starts.clear();
-            rows.clear();
+            rows.length = 0;
             active = false;
         },
     };

@@ -493,7 +493,7 @@ class RouterFacade {
                     ? options.event.requestContext.http.method
                     : null;
             if (WebframezHooks_1.WebframezHooks.hasListeners("http.request.start")) {
-                yield WebframezHooks_1.WebframezHooks.emit("http.request.start", {
+                const pending = WebframezHooks_1.WebframezHooks.dispatch("http.request.start", {
                     operationId: httpOperationId,
                     name: initialMethod || (this.mode === "aws-lambda" ? "lambda" : "request"),
                     attributes: {
@@ -501,6 +501,8 @@ class RouterFacade {
                         "webframez.mode": this.mode,
                     },
                 });
+                if (pending)
+                    yield pending;
             }
             let request;
             try {
@@ -529,8 +531,9 @@ class RouterFacade {
                     },
                 });
                 const errorResult = this.handleError(fallbackRequest, response, statusCode, e);
+                (0, RequestTiming_1.finishRequestTiming)(true);
                 if (WebframezHooks_1.WebframezHooks.hasListeners("http.request.error")) {
-                    yield WebframezHooks_1.WebframezHooks.emit("http.request.error", {
+                    const pending = WebframezHooks_1.WebframezHooks.dispatch("http.request.error", {
                         operationId: httpOperationId,
                         name: `${fallbackRequest.method || "HTTP"} unmatched`,
                         status: "error",
@@ -539,6 +542,8 @@ class RouterFacade {
                         response,
                         attributes: Object.assign(Object.assign({ "http.request.method": fallbackRequest.method || null, "http.response.status_code": statusCode }, requestTelemetryAttributes(fallbackRequest)), { "webframez.mode": this.mode }),
                     });
+                    if (pending)
+                        yield pending;
                 }
                 return errorResult;
             }
@@ -562,8 +567,9 @@ class RouterFacade {
             }
             if (!route) {
                 const notFoundResult = this.handleError(request, response, 404, "Not found '" + request.url + "' ...");
+                (0, RequestTiming_1.finishRequestTiming)(false);
                 if (WebframezHooks_1.WebframezHooks.hasListeners("http.request.end")) {
-                    yield WebframezHooks_1.WebframezHooks.emit("http.request.end", {
+                    const pending = WebframezHooks_1.WebframezHooks.dispatch("http.request.end", {
                         operationId: httpOperationId,
                         name: `${request.method} unmatched`,
                         status: "ok",
@@ -571,13 +577,16 @@ class RouterFacade {
                         response,
                         attributes: Object.assign(Object.assign({ "http.request.method": request.method, "http.response.status_code": 404 }, requestTelemetryAttributes(request)), { "webframez.mode": this.mode }),
                     });
+                    if (pending)
+                        yield pending;
                 }
                 return notFoundResult;
             }
             if (!(route.component && typeof route.component === "function") && !(route.controller && route.method_name)) {
                 const missingRouteResult = this.handleError(request, response, 404, "Missing route function ...");
+                (0, RequestTiming_1.finishRequestTiming)(false);
                 if (WebframezHooks_1.WebframezHooks.hasListeners("http.request.end")) {
-                    yield WebframezHooks_1.WebframezHooks.emit("http.request.end", {
+                    const pending = WebframezHooks_1.WebframezHooks.dispatch("http.request.end", {
                         operationId: httpOperationId,
                         name: `${request.method} ${route.path}`,
                         status: "ok",
@@ -585,6 +594,8 @@ class RouterFacade {
                         response,
                         attributes: Object.assign(Object.assign({ "http.request.method": request.method, "http.response.status_code": 404, "url.template": route.path, "webframez.route": route.path }, requestTelemetryAttributes(request)), { "webframez.mode": this.mode }),
                     });
+                    if (pending)
+                        yield pending;
                 }
                 return missingRouteResult;
             }
@@ -600,8 +611,9 @@ class RouterFacade {
                     return;
                 if (request.method === "OPTIONS" && !request.skipOptionsForward) {
                     const optionsResult = this.handleReturn(request, response, "");
+                    (0, RequestTiming_1.finishRequestTiming)(response.statusCode >= 500);
                     if (WebframezHooks_1.WebframezHooks.hasListeners("http.request.end")) {
-                        yield WebframezHooks_1.WebframezHooks.emit("http.request.end", {
+                        const pending = WebframezHooks_1.WebframezHooks.dispatch("http.request.end", {
                             operationId: httpOperationId,
                             name: `${request.method} ${route.path}`,
                             status: "ok",
@@ -609,13 +621,19 @@ class RouterFacade {
                             response,
                             attributes: Object.assign(Object.assign({ "http.request.method": request.method, "http.response.status_code": response.statusCode || 200, "url.template": route.path, "webframez.route": route.path }, requestTelemetryAttributes(request)), { "webframez.mode": this.mode }),
                         });
+                        if (pending)
+                            yield pending;
                     }
                     return optionsResult;
                 }
                 let result = null;
                 routeOperationId = WebframezHooks_1.WebframezHooks.createOperationId("route");
+                const handlerKey = route.controller && route.method_name
+                    ? `${route.controller.name || "Controller"}@${route.method_name}`
+                    : "component";
+                (0, RequestTiming_1.startHandlerTiming)(handlerKey);
                 if (WebframezHooks_1.WebframezHooks.hasListeners("route.handler.start")) {
-                    yield WebframezHooks_1.WebframezHooks.emit("route.handler.start", {
+                    const pending = WebframezHooks_1.WebframezHooks.dispatch("route.handler.start", {
                         operationId: routeOperationId,
                         parentOperationId: httpOperationId,
                         name: `${request.method} ${route.path}`,
@@ -623,18 +641,19 @@ class RouterFacade {
                             "http.request.method": request.method,
                             "url.template": route.path,
                             "webframez.route": route.path,
-                            "webframez.route.handler": route.controller && route.method_name
-                                ? `${route.controller.name || "Controller"}@${route.method_name}`
-                                : "component",
+                            "webframez.route.handler": handlerKey,
                         },
                     });
+                    if (pending)
+                        yield pending;
                 }
                 if (route.controller && route.method_name) {
                     const controllerInstance = new route.controller();
                     if (!controllerInstance[route.method_name]) {
                         const unknownMethodResult = this.handleError(request, response, 404, "Unknown method '" + route.method_name + "'.");
+                        (0, RequestTiming_1.finishRequestTiming)(false, true);
                         if (WebframezHooks_1.WebframezHooks.hasListeners("route.handler.error")) {
-                            yield WebframezHooks_1.WebframezHooks.emit("route.handler.error", {
+                            const pending = WebframezHooks_1.WebframezHooks.dispatch("route.handler.error", {
                                 operationId: routeOperationId,
                                 parentOperationId: httpOperationId,
                                 name: `${request.method} ${route.path}`,
@@ -648,9 +667,11 @@ class RouterFacade {
                                     "webframez.route.handler": `${route.controller.name || "Controller"}@${route.method_name}`,
                                 },
                             });
+                            if (pending)
+                                yield pending;
                         }
                         if (WebframezHooks_1.WebframezHooks.hasListeners("http.request.end")) {
-                            yield WebframezHooks_1.WebframezHooks.emit("http.request.end", {
+                            const pending = WebframezHooks_1.WebframezHooks.dispatch("http.request.end", {
                                 operationId: httpOperationId,
                                 name: `${request.method} ${route.path}`,
                                 status: "ok",
@@ -658,6 +679,8 @@ class RouterFacade {
                                 response,
                                 attributes: Object.assign(Object.assign({ "http.request.method": request.method, "http.response.status_code": 404, "url.template": route.path, "webframez.route": route.path }, requestTelemetryAttributes(request)), { "webframez.mode": this.mode }),
                             });
+                            if (pending)
+                                yield pending;
                         }
                         return unknownMethodResult;
                     }
@@ -667,8 +690,9 @@ class RouterFacade {
                     result = yield DataActivity_1.DataActivity.withContext({ source: { type: "http", name: route.path } }, () => route.component(request, response));
                 }
                 const returnResult = this.handleReturn(request, response, result);
+                (0, RequestTiming_1.finishRequestTiming)(response.statusCode >= 500);
                 if (WebframezHooks_1.WebframezHooks.hasListeners("route.handler.end")) {
-                    yield WebframezHooks_1.WebframezHooks.emit("route.handler.end", {
+                    const pending = WebframezHooks_1.WebframezHooks.dispatch("route.handler.end", {
                         operationId: routeOperationId,
                         parentOperationId: httpOperationId,
                         name: `${request.method} ${route.path}`,
@@ -680,9 +704,11 @@ class RouterFacade {
                             "webframez.route": route.path,
                         },
                     });
+                    if (pending)
+                        yield pending;
                 }
                 if (WebframezHooks_1.WebframezHooks.hasListeners("http.request.end")) {
-                    yield WebframezHooks_1.WebframezHooks.emit("http.request.end", {
+                    const pending = WebframezHooks_1.WebframezHooks.dispatch("http.request.end", {
                         operationId: httpOperationId,
                         name: `${request.method} ${route.path}`,
                         status: "ok",
@@ -690,6 +716,8 @@ class RouterFacade {
                         response,
                         attributes: Object.assign(Object.assign({ "http.request.method": request.method, "http.response.status_code": response.statusCode || 200, "url.template": route.path, "webframez.route": route.path }, requestTelemetryAttributes(request)), { "webframez.mode": this.mode }),
                     });
+                    if (pending)
+                        yield pending;
                 }
                 return returnResult;
             }
@@ -708,8 +736,9 @@ class RouterFacade {
                     else {
                         middlewareErrorResult = this.handleError(request, response, (_a = e.statusCode) !== null && _a !== void 0 ? _a : (response.statusCode >= 400 ? response.statusCode : ErrorHandler_1.ErrorHandler.httpStatus(e.reason)), e.reason);
                     }
+                    (0, RequestTiming_1.finishRequestTiming)(true);
                     if (WebframezHooks_1.WebframezHooks.hasListeners("http.request.error")) {
-                        yield WebframezHooks_1.WebframezHooks.emit("http.request.error", {
+                        const pending = WebframezHooks_1.WebframezHooks.dispatch("http.request.error", {
                             operationId: httpOperationId,
                             name: `${request.method} ${route.path}`,
                             status: "error",
@@ -718,6 +747,8 @@ class RouterFacade {
                             response,
                             attributes: Object.assign(Object.assign({ "http.request.method": request.method, "http.response.status_code": response.statusCode, "url.template": route.path, "webframez.route": route.path }, requestTelemetryAttributes(request)), { "webframez.mode": this.mode }),
                         });
+                        if (pending)
+                            yield pending;
                     }
                     return middlewareErrorResult;
                 }
@@ -735,9 +766,10 @@ class RouterFacade {
                     },
                 });
                 const errorResult = this.handleError(request, response, ErrorHandler_1.ErrorHandler.httpStatus(e), e);
+                (0, RequestTiming_1.finishRequestTiming)(true);
                 if (routeOperationId) {
                     if (WebframezHooks_1.WebframezHooks.hasListeners("route.handler.error")) {
-                        yield WebframezHooks_1.WebframezHooks.emit("route.handler.error", {
+                        const pending = WebframezHooks_1.WebframezHooks.dispatch("route.handler.error", {
                             operationId: routeOperationId,
                             parentOperationId: httpOperationId,
                             name: `${request.method} ${route.path}`,
@@ -750,10 +782,12 @@ class RouterFacade {
                                 "webframez.route": route.path,
                             },
                         });
+                        if (pending)
+                            yield pending;
                     }
                 }
                 if (WebframezHooks_1.WebframezHooks.hasListeners("http.request.error")) {
-                    yield WebframezHooks_1.WebframezHooks.emit("http.request.error", {
+                    const pending = WebframezHooks_1.WebframezHooks.dispatch("http.request.error", {
                         operationId: httpOperationId,
                         name: `${request.method} ${route.path}`,
                         status: "error",
@@ -762,6 +796,8 @@ class RouterFacade {
                         response,
                         attributes: Object.assign(Object.assign({ "http.request.method": request.method, "http.response.status_code": response.statusCode, "url.template": route.path, "webframez.route": route.path }, requestTelemetryAttributes(request)), { "webframez.mode": this.mode }),
                     });
+                    if (pending)
+                        yield pending;
                 }
                 return errorResult;
             }

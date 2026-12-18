@@ -117,6 +117,17 @@ class WebframezHooksFacade {
             operationId: string;
         }
     ) {
+        const pending = this.dispatch(eventName, context);
+        if (pending) await pending;
+    }
+
+    /** Internal router fast path. Public emit always returns a Promise. */
+    dispatch<TEventName extends WebframezHookEventName>(
+        eventName: TEventName,
+        context: Omit<Partial<WebframezOperationContext>, "operation" | "phase"> & {
+            operationId: string;
+        }
+    ): void | Promise<void> {
         const handlers = this.handlers[eventName];
         if (!handlers || handlers.size < 1) {
             return;
@@ -142,11 +153,35 @@ class WebframezHooksFacade {
             },
         };
 
-        for (const handler of Array.from(handlers)) {
+        // Snapshot membership so callbacks may safely subscribe or unsubscribe.
+        const snapshot = Array.from(handlers);
+        for (let index = 0; index < snapshot.length; index++) {
             try {
-                await handler(event);
-            } catch (handlerError) {
-                console.error("[webframez:hooks] Handler failed:", handlerError);
+                const handler = snapshot[index];
+                const result = handler(event);
+                if (result && typeof result.then === "function") {
+                    return this.resume(result, snapshot, index + 1, event);
+                }
+            } catch (error) {
+                console.error("[webframez:hooks] Handler failed:", error);
+            }
+        }
+    }
+
+    private async resume(pending: Promise<void>, handlers: WebframezHookHandler<any>[], index: number, event: WebframezLifecycleEvent) {
+        try {
+            await pending;
+        } catch (error) {
+            console.error("[webframez:hooks] Handler failed:", error);
+        }
+
+        for (; index < handlers.length; index++) {
+            try {
+                const handler = handlers[index];
+                const result = handler(event);
+                if (result && typeof result.then === "function") await result;
+            } catch (error) {
+                console.error("[webframez:hooks] Handler failed:", error);
             }
         }
     }

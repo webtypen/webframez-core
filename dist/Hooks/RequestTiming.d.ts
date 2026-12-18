@@ -1,3 +1,7 @@
+type Observer = (layer: 0 | 1, key: string, ms: number, failed: boolean, wait: number, queries: number) => void;
+export declare function observeRequests(next?: Observer): void;
+export declare function startHandlerTiming(key: string): void;
+export declare function finishRequestTiming(failed: boolean, handlerFailed?: boolean): void;
 export declare function withRequestTiming<T>(run: () => T): T;
 export declare function startTiming(phase: "route" | "middleware" | "database"): (() => void) | undefined;
 export declare function timingAttributes(): {
@@ -13,3 +17,4 @@ export declare function timingAttributes(): {
     "webframez.database.duration_ms": number;
     "webframez.database.query_count": number;
 };
+export {};

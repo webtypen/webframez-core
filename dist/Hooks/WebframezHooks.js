@@ -62,25 +62,58 @@ class WebframezHooksFacade {
     }
     emit(eventName, context) {
         return __awaiter(this, void 0, void 0, function* () {
-            const handlers = this.handlers[eventName];
-            if (!handlers || handlers.size < 1) {
-                return;
-            }
-            const parsed = parseEventName(eventName);
-            const attributes = Object.assign({}, (context.attributes || {}));
-            if (context.error && attributes["error.type"] === undefined) {
-                attributes["error.type"] = normalizeErrorType(context.error);
-            }
-            const event = {
-                type: eventName,
-                context: Object.assign(Object.assign({}, context), { operation: parsed.operation, phase: parsed.phase, timestamp: context.timestamp || new Date(), attributes }),
-            };
-            for (const handler of Array.from(handlers)) {
-                try {
-                    yield handler(event);
+            const pending = this.dispatch(eventName, context);
+            if (pending)
+                yield pending;
+        });
+    }
+    /** Internal router fast path. Public emit always returns a Promise. */
+    dispatch(eventName, context) {
+        const handlers = this.handlers[eventName];
+        if (!handlers || handlers.size < 1) {
+            return;
+        }
+        const parsed = parseEventName(eventName);
+        const attributes = Object.assign({}, (context.attributes || {}));
+        if (context.error && attributes["error.type"] === undefined) {
+            attributes["error.type"] = normalizeErrorType(context.error);
+        }
+        const event = {
+            type: eventName,
+            context: Object.assign(Object.assign({}, context), { operation: parsed.operation, phase: parsed.phase, timestamp: context.timestamp || new Date(), attributes }),
+        };
+        // Snapshot membership so callbacks may safely subscribe or unsubscribe.
+        const snapshot = Array.from(handlers);
+        for (let index = 0; index < snapshot.length; index++) {
+            try {
+                const handler = snapshot[index];
+                const result = handler(event);
+                if (result && typeof result.then === "function") {
+                    return this.resume(result, snapshot, index + 1, event);
                 }
-                catch (handlerError) {
-                    console.error("[webframez:hooks] Handler failed:", handlerError);
+            }
+            catch (error) {
+                console.error("[webframez:hooks] Handler failed:", error);
+            }
+        }
+    }
+    resume(pending, handlers, index, event) {
+        return __awaiter(this, void 0, void 0, function* () {
+            try {
+                yield pending;
+            }
+            catch (error) {
+                console.error("[webframez:hooks] Handler failed:", error);
+            }
+            for (; index < handlers.length; index++) {
+                try {
+                    const handler = handlers[index];
+                    const result = handler(event);
+                    if (result && typeof result.then === "function")
+                        yield result;
+                }
+                catch (error) {
+                    console.error("[webframez:hooks] Handler failed:", error);
                 }
             }
         });

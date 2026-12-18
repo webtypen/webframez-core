@@ -2,7 +2,12 @@ import { AsyncLocalStorage } from "async_hooks";
 import { performance } from "perf_hooks";
 import { WebframezHooks } from "./WebframezHooks";
 
+type Observer = (layer: 0 | 1, key: string, ms: number, failed: boolean, wait: number, queries: number) => void;
+
 type Durations = {
+    observer?: Observer;
+    handler?: string;
+    handlerStarted?: number;
     started: number;
     route: number;
     middleware: number;
@@ -12,9 +17,35 @@ type Durations = {
 
 const timings = new AsyncLocalStorage<Durations>();
 
+let observer: Observer | undefined;
+
+export function observeRequests(next?: Observer) {
+    observer = next;
+}
+
+export function startHandlerTiming(key: string) {
+    if (!observer) return;
+    const current = timings.getStore();
+    if (!current || current.observer !== observer) return;
+    current.handler = key;
+    current.handlerStarted = performance.now();
+}
+
+export function finishRequestTiming(failed: boolean, handlerFailed = failed) {
+    if (!observer) return;
+    const current = timings.getStore();
+    if (!current || current.observer !== observer) return;
+    current.observer = undefined;
+    const end = performance.now();
+    if (current.handlerStarted !== undefined) {
+        observer(1, current.handler!, end - current.handlerStarted, handlerFailed, 0, 0);
+    }
+    observer(0, "all", end - current.started, failed, current.database, current.queries);
+}
+
 export function withRequestTiming<T>(run: () => T): T {
-    if (!WebframezHooks.hasListeners("http.request.end") && !WebframezHooks.hasListeners("http.request.error")) return run();
-    return timings.run({ started: performance.now(), route: 0, middleware: 0, database: 0, queries: 0 }, run);
+    if (!observer && !WebframezHooks.hasListeners("http.request.end") && !WebframezHooks.hasListeners("http.request.error")) return run();
+    return timings.run({ observer, started: performance.now(), route: 0, middleware: 0, database: 0, queries: 0 }, run);
 }
 
 export function startTiming(phase: "route" | "middleware" | "database") {
