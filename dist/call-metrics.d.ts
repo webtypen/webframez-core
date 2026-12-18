@@ -1,0 +1,14 @@
+export { refineApiCall } from "./Hooks/ApiTiming";
+export declare const upperMs: readonly [1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000, number];
+export interface CallMetricsOptions {
+    enabled?: boolean;
+    existingCallMetricsEnabled?: boolean;
+    endpoint: string;
+    token: string;
+    catalog: readonly string[];
+    revision: number;
+}
+export declare function startCallMetrics(options: CallMetricsOptions): {
+    flush: () => Promise<void>;
+    stop(): void;
+} | undefined;

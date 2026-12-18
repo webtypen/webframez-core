@@ -1,6 +1,6 @@
 {
     "name": "@webtypen/webframez-core",
-    "version": "0.3.129",
+    "version": "0.3.130",
     "description": "The core package of the typescript based webframez (web-framework) by webtypen.de",
     "homepage": "https://webtypen.de/",
     "license": "MIT",
@@ -38,6 +38,9 @@
         "build-cache.js",
         "build-cache.d.ts",
         "docs/datatables.md",
+        "call-metrics.js",
+        "call-metrics.d.ts",
+        "docs/call-metrics.md",
         "docs/data-activity.md"
     ],
     "scripts": {

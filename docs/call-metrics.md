@@ -1,0 +1,32 @@
+# Optional call metrics
+
+Use one backend per process. The optional entry ships with Core and uses Node built-ins. The historic SigNoz artifact in dist has no active initializer. The separate @webtypen/webframez-telemetry 0.0.3 subscriber already records HTTP, route and queue durations. Pass its actual metrics state to the guard, or disable those metrics and any duplicate auto-instrumentation before selecting WSM. There is no automatic discovery of third-party subscribers. Do not initialize a second request resource sampler. Tracing and CPU profiling are unnecessary.
+
+```ts
+import { startCallMetrics, refineApiCall } from "@webtypen/webframez-core/call-metrics";
+
+const calls = startCallMetrics({
+    enabled: process.env.CALL_METRICS === "1",
+    existingCallMetricsEnabled: false, // use the actual legacy switch if present
+    endpoint: process.env.CALL_ENDPOINT!,
+    token: process.env.CALL_TOKEN!,
+    revision: 1,
+    catalog: ["http.request:all", "route.handler:Orders@save", "queue.job:Rebuild",
+              "api.function:shop.invoke", "api.function:shop.set_data.orders.update"]
+});
+// Inside shop.set_data after server-side registry resolution
+// refineApiCall("orders.update");
+// At shutdown use calls?.stop(). The partial window is discarded.
+```
+
+Initialize once before accepting work. Assign one secret per process slot, including separate workers. Only HTTPS is accepted outside IPv4 loopback. Keep the token (32 random bytes in lowercase hex) in secret storage. No credentials in the URL. No SDK, instrumentation timer or network activity is required by default.
+
+ApiScopeRegistry, MCP and local agent dispatchers enter DataActivity.withContext with explicit apiFunction scope and name. Only that explicit boundary is measured. A direct handle call bypassing dispatch has no automatic metric. For shared operations call refineApiCall once with a canonical server-registered suffix after authorization. This changes the current series without creating a second call. Never pass request values. For example, in Simplebis the base key is simplebis-mcp-registry.simplebis.set_data. Map approved datatype and operation pairs to constant suffixes. A failed lookup stays on the base key.
+
+## Window protocol v1
+
+POST /api/calls/v1/windows with Bearer authentication, JSON and Content-Length. The collector acknowledges a committed window with 200 and X-Wfz-Calls equal to 1. No redirects or fallback to another endpoint. Missing capability or any failure gets one identical retry, 2 s deadline per attempt. One batch in flight, no disk queue. At most 16 KiB, 4096 pending hook starts (expire after an hour), 60 static catalog entries plus four overflow series. Each process sends a heartbeat even when idle. Restarts can lose partial intervals. Missing windows are gaps, never zeros.
+
+The object contains v, revision, catalog (SHA-256 of JSON.stringify of the ordered catalog), slot (UTC Unix time divided by 30 seconds, rounded down), drops, gaps, overflow and rows. Drops count lost observations including failed deliveries, gaps count skipped or unacknowledged windows, overflow counts observations grouped under other. Loss counters saturate at 2147483647 and carry forward until acknowledged. A lost ACK can overstate loss. Each row is an array of series index, errors, duration sum in µs, DB wait sum in µs, DB operation count, then 14 disjoint counts with inclusive upper bounds in ms of 1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000 and infinity. Sum matching buckets before estimating quantiles. Never sum counts across layers.
+
+Indices 0–3 group unknown HTTP, route, queue and API keys respectively. Catalog indices start at 4. Map durations to http.server.request.duration, webframez.route.handler.duration, webframez.queue.job.duration and webframez.api.function.duration, converting to seconds when required. HTTP is process-wide. DB wait covers DBConnection.runQuery and execute inside HTTP only, may overlap and is not CPU time. Errors count terminal failures or observed HTTP 5xx, API errors count thrown/rejected calls. Deployment markers belong in separate deployment history.

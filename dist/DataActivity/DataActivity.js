@@ -24,6 +24,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.DataActivity = void 0;
+const ApiTiming_1 = require("../Hooks/ApiTiming");
 const async_hooks_1 = require("async_hooks");
 const crypto_1 = require("crypto");
 const cloneDeep_1 = __importDefault(require("lodash/cloneDeep"));
@@ -82,8 +83,10 @@ class DataActivity {
     static withContext(context, callback) {
         const merged = Object.assign(Object.assign({}, this.context.getStore()), context);
         const provenance = (0, DataActivityProvenance_1.dataActivityProvenance)(Object.assign(Object.assign({}, QueueExecutionContext_1.QueueExecutionContext.getContext().dataActivity), merged));
-        return this.context.run(merged, () => Object.keys(provenance).length
+        const run = () => this.context.run(merged, () => Object.keys(provenance).length
             ? QueueExecutionContext_1.QueueExecutionContext.withMetadata({ dataActivity: provenance }, callback) : callback());
+        const api = context.apiFunction;
+        return typeof (api === null || api === void 0 ? void 0 : api.scope) === "string" && typeof api.name === "string" ? (0, ApiTiming_1.timeApiCall)(api.scope, api.name, run) : run();
     }
     static withRequest(request, callback) {
         var _a;

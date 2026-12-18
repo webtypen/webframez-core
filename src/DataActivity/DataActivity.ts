@@ -1,3 +1,4 @@
+import { timeApiCall } from "../Hooks/ApiTiming";
 import { AsyncLocalStorage } from "async_hooks";
 import { randomUUID } from "crypto";
 import cloneDeep from "lodash/cloneDeep";
@@ -86,8 +87,10 @@ export class DataActivity {
     static withContext<T>(context: DataActivityContext, callback: () => T): T {
         const merged = { ...this.context.getStore(), ...context };
         const provenance = dataActivityProvenance({ ...(QueueExecutionContext.getContext().dataActivity as any), ...merged });
-        return this.context.run(merged, () => Object.keys(provenance).length
+        const run = () => this.context.run(merged, () => Object.keys(provenance).length
             ? QueueExecutionContext.withMetadata({ dataActivity: provenance }, callback) : callback());
+        const api = context.apiFunction;
+        return typeof api?.scope === "string" && typeof api.name === "string" ? timeApiCall(api.scope, api.name, run) : run();
     }
 
     static withRequest<T>(request: Request, callback: () => T): T {
