@@ -40,7 +40,7 @@ const { startCallMetrics } = require("../call-metrics");
         catalog: ["queue.job:Example"],
     });
     const worker = new QueueWorkerCommand({ arguments: [], options: {} });
-    worker.workerKey = "fixture";
+    worker.workerKey = process.argv[4] || "fixture";
     worker.workerConfig = {};
     worker.jobTypes = {
         Example: class extends BaseQueueJob {
