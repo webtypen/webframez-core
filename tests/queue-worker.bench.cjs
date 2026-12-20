@@ -7,8 +7,10 @@ const { BaseQueueJob, DBConnection, Config } = require("../dist");
 const { startCallMetrics } = require("../call-metrics");
 (async () => {
     const mode = process.argv[2],
-        n = 50000,
-        warm = 5000;
+        delayed = process.argv[3] === "delayed",
+        n = delayed ? 500 : 50000,
+        warm = n / 10,
+        interval = n / 20;
     assert.ok(["off", "base", "on", "down"].includes(mode));
     let sent = 0,
         count = 0,
@@ -42,7 +44,7 @@ const { startCallMetrics } = require("../call-metrics");
     worker.workerConfig = {};
     worker.jobTypes = {
         Example: class extends BaseQueueJob {
-            async handle() {}
+            async handle() { if (delayed) await new Promise(resolve => setTimeout(resolve, 5)); }
         },
     };
     worker.updateWorkerStatus = worker.log = () => {};
@@ -54,7 +56,7 @@ const { startCallMetrics } = require("../call-metrics");
     worker.waitRun = async () => {
         if (count > warm) samples.push(performance.now() - at);
         if (count % 100 === 0) await new Promise(setImmediate);
-        if (count % 2500 === 0) {
+        if (count % interval === 0) {
             offset += 30000;
             if (count === warm || count === warm + n) await metrics?.flush();
             else void metrics?.flush();
