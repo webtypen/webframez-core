@@ -23,6 +23,7 @@ test("queue details remain bounded, negotiate independently, replay immutable by
     const metrics = startCallMetrics({
         enabled: true,
         queueDetails: true,
+        queueOnly: true,
         endpoint: "http://127.0.0.1:" + receiver.address().port,
         token: randomBytes(32).toString("hex"),
         revision: 1,
@@ -51,7 +52,9 @@ test("queue details remain bounded, negotiate independently, replay immutable by
     await attempt(1);
     assert.equal((await flush()).jobs, undefined);
     for (let i = 0; i < 3000; i++) await attempt(i);
+    require("../call-metrics").timeRegisteredApiCall("internal", "dispatch", () => 1);
     const full = await flush();
+    assert.ok(full.rows.every(r => r[0] === 2 || r[0] >= 4));
     assert.equal(full.jobs.length, 17);
     assert.equal(full.jobs.find((r) => r[0] === 2)[1], 2984);
     assert.equal(

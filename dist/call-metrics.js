@@ -76,6 +76,9 @@ function startCallMetrics(options) {
     const queue = options.queueDetails === true;
     if (queue && (catalog.includes("queue.job:other") || catalog.filter(k => k.startsWith("queue.job:")).length > 16))
         throw Error("Invalid queue catalog");
+    const queueOnly = options.queueOnly === true;
+    if (queueOnly && (!queue || options.environmentLoad || catalog.some(k => !k.startsWith("queue.job:"))))
+        throw Error("Invalid queue-only configuration");
     const load = options.environmentLoad;
     const mask = ((load === null || load === void 0 ? void 0 : load.http) ? 1 : 0) | ((load === null || load === void 0 ? void 0 : load.sockets) ? 2 : 0);
     const key = (load === null || load === void 0 ? void 0 : load.key) || "";
@@ -152,8 +155,10 @@ function startCallMetrics(options) {
         row[bucket]++;
         current.samples++;
     };
-    (0, ApiTiming_1.observeApiCalls)((key, ms, error) => record(3, key, ms, error));
-    (0, RequestTiming_1.observeRequests)(record, !!(mask & 1));
+    if (!queueOnly) {
+        (0, ApiTiming_1.observeApiCalls)((key, ms, error) => record(3, key, ms, error));
+        (0, RequestTiming_1.observeRequests)(record, !!(mask & 1));
+    }
     function connectSocket(identity) {
         let scope = (0, EnvironmentLoad_1.validScope)(identity) ? identity : "unknown";
         let ended = false;
@@ -335,8 +340,10 @@ function startCallMetrics(options) {
             closed = true;
             clearTimeout(timer);
             off.forEach((f) => f());
-            (0, ApiTiming_1.observeApiCalls)();
-            (0, RequestTiming_1.observeRequests)();
+            if (!queueOnly) {
+                (0, ApiTiming_1.observeApiCalls)();
+                (0, RequestTiming_1.observeRequests)();
+            }
             if (queue)
                 (0, QueueTiming_1.observeQueueAttempts)();
             starts.clear();

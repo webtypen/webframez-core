@@ -6,6 +6,7 @@ export interface CallMetricsOptions {
     enabled?: boolean;
     environmentLoad?: LoadOptions;
     queueDetails?: boolean;
+    queueOnly?: boolean;
     existingCallMetricsEnabled?: boolean;
     endpoint: string;
     token: string;

@@ -30,6 +30,7 @@ const { startCallMetrics } = require("../call-metrics");
     if (mode === "down") server.close();
     const metrics = startCallMetrics({
         enabled: mode !== "off",
+        queueOnly: mode !== "base",
         queueDetails: mode !== "base",
         token: randomBytes(32).toString("hex"),
         endpoint,
