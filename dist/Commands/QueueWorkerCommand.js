@@ -13,6 +13,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.QueueWorkerCommand = void 0;
+const QueueTiming_1 = require("../Hooks/QueueTiming");
 const QueueJobNotification_1 = require("../Queue/QueueJobNotification");
 const QueueExecutionContext_1 = require("../Queue/QueueExecutionContext");
 const fs_1 = __importDefault(require("fs"));
@@ -685,6 +686,7 @@ class QueueWorkerCommand extends ConsoleCommand_1.ConsoleCommand {
                                 "webframez.queue.worker": this.workerKey,
                             },
                         });
+                        const settle = (0, QueueTiming_1.bindQueueAttempt)(jobOperationId, job);
                         try {
                             jobInstance = jobType ? new jobType() : null;
                             retryPolicy = QueueRetryPolicy_1.QueueRetryPolicy.resolve(job.jobclass, jobType, yield ((_a = jobInstance === null || jobInstance === void 0 ? void 0 : jobInstance.retryPolicy) === null || _a === void 0 ? void 0 : _a.call(jobInstance, job)));
@@ -723,7 +725,7 @@ class QueueWorkerCommand extends ConsoleCommand_1.ConsoleCommand {
                             if (jobNotification) {
                                 yield NotificationService_1.NotificationService.setChangingStatus(jobNotification, job.status === "pending" ? "pending" : "success");
                             }
-                            yield DBConnection_1.DBConnection.documentStore(connection)
+                            const successWrite = yield DBConnection_1.DBConnection.documentStore(connection)
                                 .collection("queue_jobs")
                                 .updateOne({ _id: job._id }, {
                                 $set: {
@@ -736,6 +738,9 @@ class QueueWorkerCommand extends ConsoleCommand_1.ConsoleCommand {
                                     handoff_count: job.handoffs.length,
                                 },
                             });
+                            settle === null || settle === void 0 ? void 0 : settle((successWrite === null || successWrite === void 0 ? void 0 : successWrite.matchedCount) === 0 ? undefined :
+                                job.executions[0].status === "handed_off" ? "handoff" :
+                                    job.status === "pending" ? "rescheduled" : "finished");
                             this.jobsSucceeded++;
                             if (result === null || result === void 0 ? void 0 : result.__queue_handoff)
                                 this.jobsHandedOff++;
@@ -860,7 +865,7 @@ class QueueWorkerCommand extends ConsoleCommand_1.ConsoleCommand {
                             if (jobInstance) {
                                 job.executions[0].log = jobInstance.getLog();
                             }
-                            yield DBConnection_1.DBConnection.documentStore(connection)
+                            const failureWrite = yield DBConnection_1.DBConnection.documentStore(connection)
                                 .collection("queue_jobs")
                                 .updateOne({ _id: job._id }, {
                                 $set: {
@@ -873,10 +878,15 @@ class QueueWorkerCommand extends ConsoleCommand_1.ConsoleCommand {
                                     executions: [...job.executions],
                                 },
                             });
+                            settle === null || settle === void 0 ? void 0 : settle((failureWrite === null || failureWrite === void 0 ? void 0 : failureWrite.matchedCount) === 0 ? undefined : recovered ? "recovered" : retryAt ? "retry" : "failed");
                             this.jobsFailed++;
                             this.log(recovered ? `Reconciled Job #${job.number} - ${job.jobclass} at retry exhaustion` : retryAt
                                 ? `Retry Job #${job.number} - ${job.jobclass} at ${retryAt.toISOString()} (attempt ${job.attempts_made}/${retryPolicy.maxAttempts}, error ${job.failed_attempts}/${retryPolicy.maxErrorRetries + 1})`
                                 : `Failed Job #${job.number} - ${job.jobclass} - ${(job.executions[0].duration_ms / 1000).toFixed(2)}s`);
+                        }
+                        finally {
+                            // Idempotent. A failed persistence step has no trustworthy outcome.
+                            settle === null || settle === void 0 ? void 0 : settle();
                         }
                     }));
                     this.jobsExecuted++;

@@ -5,12 +5,14 @@ export declare const upperMs: readonly [1, 5, 10, 25, 50, 100, 250, 500, 1000, 2
 export interface CallMetricsOptions {
     enabled?: boolean;
     environmentLoad?: LoadOptions;
+    queueDetails?: boolean;
     existingCallMetricsEnabled?: boolean;
     endpoint: string;
     token: string;
     catalog: readonly string[];
     revision: number;
 }
+export declare const queueDetailsVersion = 1;
 export declare function startCallMetrics(options: CallMetricsOptions): {
     flush: () => Promise<void>;
     connectSocket: ((identity: string) => (kind: SocketSample, value?: number, bytes?: number) => void) | undefined;

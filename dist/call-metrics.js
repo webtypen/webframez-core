@@ -9,11 +9,12 @@ var __awaiter = (this && this.__awaiter) || function (thisArg, _arguments, P, ge
     });
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.startCallMetrics = exports.upperMs = exports.timeRegisteredApiCall = exports.refineApiCall = exports.setRequestEnvironment = void 0;
+exports.startCallMetrics = exports.queueDetailsVersion = exports.upperMs = exports.timeRegisteredApiCall = exports.refineApiCall = exports.setRequestEnvironment = void 0;
 const node_crypto_1 = require("node:crypto");
 const node_https_1 = require("node:https");
 const node_http_1 = require("node:http");
 const node_perf_hooks_1 = require("node:perf_hooks");
+const QueueTiming_1 = require("./Hooks/QueueTiming");
 const ApiTiming_1 = require("./Hooks/ApiTiming");
 const EnvironmentLoad_1 = require("./Hooks/EnvironmentLoad");
 const RequestTiming_1 = require("./Hooks/RequestTiming");
@@ -27,6 +28,7 @@ exports.upperMs = Object.freeze([1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 50
 const period = 30000;
 const layers = ["http.request", "route.handler", "queue.job", "api.function"];
 let active = false;
+exports.queueDetailsVersion = 1;
 function post(url, token, body) {
     return new Promise((resolve) => {
         const send = url.protocol === "https:" ? node_https_1.request : node_http_1.request;
@@ -40,7 +42,7 @@ function post(url, token, body) {
                 "content-length": Buffer.byteLength(body),
             },
         }, (res) => {
-            resolve(res.statusCode === 200 && res.headers["x-wfz-calls"] === "1" ? String(res.headers["x-wfz-load"] || "base") : false);
+            resolve(res.statusCode === 200 && res.headers["x-wfz-calls"] === "1" ? { load: String(res.headers["x-wfz-load"] || "base"), queue: res.headers["x-wfz-queue"] === "1" } : false);
             res.destroy();
         });
         const timeout = setTimeout(() => req.destroy(new Error("timeout")), 2000);
@@ -71,6 +73,9 @@ function startCallMetrics(options) {
         new Set(catalog).size !== catalog.length ||
         catalog.some((k) => !/^(http\.request|route\.handler|queue\.job|api\.function):[A-Za-z_][A-Za-z0-9_.@-]{0,95}$/.test(k)))
         throw new Error("Invalid call metrics configuration");
+    const queue = options.queueDetails === true;
+    if (queue && (catalog.includes("queue.job:other") || catalog.filter(k => k.startsWith("queue.job:")).length > 16))
+        throw Error("Invalid queue catalog");
     const load = options.environmentLoad;
     const mask = ((load === null || load === void 0 ? void 0 : load.http) ? 1 : 0) | ((load === null || load === void 0 ? void 0 : load.sockets) ? 2 : 0);
     const key = (load === null || load === void 0 ? void 0 : load.key) || "";
@@ -86,7 +91,7 @@ function startCallMetrics(options) {
     });
     const starts = new Map();
     const count = (n) => Math.min(2147483647, n);
-    const windowAt = (slot, previous) => ({ load: mask ? new EnvironmentLoad_1.EnvironmentLoad(previous) : undefined, slot, rows: [], overflow: 0, samples: 0 });
+    const windowAt = (slot, previous) => ({ jobs: queue ? new Map() : undefined, load: mask ? new EnvironmentLoad_1.EnvironmentLoad(previous) : undefined, slot, rows: [], overflow: 0, samples: 0 });
     let current = windowAt(Math.floor(Date.now() / period));
     let pending;
     let drops = 0, gaps = 0;
@@ -186,9 +191,66 @@ function startCallMetrics(options) {
             starts.delete(context.operationId);
             const failed = phase === "error" || Number((_a = context.attributes) === null || _a === void 0 ? void 0 : _a["http.response.status_code"]) >= 500;
             record(2, start.key, node_perf_hooks_1.performance.now() - start.at, failed);
+            // Old or custom producers cannot attest a durable outcome.
+            if (queue && !start.bound)
+                current.jobs = undefined;
         })),
     ];
-    let negotiated = false;
+    if (queue)
+        (0, QueueTiming_1.observeQueueAttempts)((operation, { wait, previous }) => {
+            var _a;
+            const start = starts.get(operation);
+            if (!start || start.bound)
+                return;
+            start.bound = true;
+            const id = typeof start.key === "string" ? (_a = ids[2].get(start.key)) !== null && _a !== void 0 ? _a : 2 : 2;
+            let settled = false;
+            return outcome => {
+                if (closed || settled)
+                    return;
+                settled = true;
+                const slot = Math.floor(Date.now() / period);
+                advance(slot);
+                if (!outcome || slot < current.slot) {
+                    current.jobs = undefined;
+                    return;
+                }
+                const jobs = current.jobs;
+                if (!jobs)
+                    return;
+                let row = jobs.get(id);
+                if (!row) {
+                    row = Array(41).fill(0);
+                    row[0] = id;
+                    jobs.set(id, row);
+                }
+                row[1]++;
+                row[2] += Number(outcome === "failed" || outcome === "retry" || outcome === "recovered");
+                row[3] += Number(previous === "failed");
+                row[4] += Number(outcome === "retry");
+                row[5] += Number(outcome === "failed");
+                row[6] += Number(outcome === "recovered");
+                row[7] += Number(outcome === "handoff");
+                row[8] += Number(outcome === "rescheduled");
+                // Reuse the lifecycle start. The settlement boundary includes error handling and storage.
+                const us = Math.round((node_perf_hooks_1.performance.now() - start.at) * 1000);
+                row[9] += us;
+                row[10] = Math.max(row[10], us);
+                let bucket = 0;
+                while (us > exports.upperMs[bucket] * 1000)
+                    bucket++;
+                row[13 + bucket]++;
+                if (wait !== undefined) {
+                    row[11] += wait;
+                    row[12]++;
+                    bucket = 0;
+                    while (wait > exports.upperMs[bucket])
+                        bucket++;
+                    row[27 + bucket]++;
+                }
+            };
+        });
+    let negotiated = false, queueNegotiated = false;
     function sendPending() {
         return __awaiter(this, void 0, void 0, function* () {
             for (const [key, start] of starts)
@@ -200,22 +262,35 @@ function startCallMetrics(options) {
             advance(now);
             if (!pending || now <= pending.slot)
                 return;
-            const { slot, rows, overflow, samples, load: detail } = pending;
+            const { slot, rows, overflow, samples, jobs, load: detail } = pending;
             pending = undefined;
             const batch = { v: 1, catalog: catalogHash, revision, slot, drops, gaps, overflow, rows: rows.filter(Boolean) };
             drops = gaps = 0;
             let body = JSON.stringify(batch);
+            let payload = batch;
+            if (jobs && queueNegotiated) {
+                const values = [...jobs.values()];
+                if (values.every(row => row.every(n => Number.isSafeInteger(n) && n >= 0 && n < Math.pow(2, 46)))) {
+                    const extended = Object.assign(Object.assign({}, batch), { jobs: values });
+                    const wire = JSON.stringify(extended);
+                    if (wire.length <= 16384) {
+                        payload = extended;
+                        body = wire;
+                    }
+                }
+            }
             if (detail && negotiated) {
                 const load = Object.assign({ keyId }, detail.encode(key, mask));
                 const valid = (row) => row.every(n => Number.isSafeInteger(n) && n >= 0 && n < Math.pow(2, 44));
                 if (valid(load.unknown) && valid(load.other) && load.top.every(([, row]) => valid(row))) {
-                    const extended = JSON.stringify(Object.assign(Object.assign({}, batch), { load }));
+                    const extended = JSON.stringify(Object.assign(Object.assign({}, payload), { load }));
                     if (extended.length <= 16384)
                         body = extended;
                 }
             }
             const ack = body.length <= 16384 && ((yield post(url, token, body)) || (!closed && (yield post(url, token, body))));
-            negotiated = !!mask && ack === "1-" + keyId;
+            negotiated = !!mask && !!ack && ack.load === "1-" + keyId;
+            queueNegotiated = queue && !!ack && ack.queue;
             if (ack)
                 return;
             gaps = count(gaps + batch.gaps + 1);
@@ -262,6 +337,8 @@ function startCallMetrics(options) {
             off.forEach((f) => f());
             (0, ApiTiming_1.observeApiCalls)();
             (0, RequestTiming_1.observeRequests)();
+            if (queue)
+                (0, QueueTiming_1.observeQueueAttempts)();
             starts.clear();
             current.rows.length = 0;
             pending = undefined;

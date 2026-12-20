@@ -139,6 +139,24 @@ test("managed concurrency bounds active jobs and drains all isolated contexts", 
 
 test("repeated cooperative handoffs record each successor without exhausting attempts", async t => {
     const { BaseQueueJob, QueueExecutionContext } = require('../dist');
+    const { startCallMetrics } = require("../call-metrics");
+    const sent = [];
+    const receiver = require("node:http").createServer(async (req, res) => {
+        let wire = "";
+        for await (const part of req) wire += part;
+        sent.push(JSON.parse(wire));
+        res.writeHead(200, { "x-wfz-calls": "1", "x-wfz-queue": "1" }).end();
+    });
+    await new Promise(resolve => receiver.listen(0, "127.0.0.1", resolve));
+    let clock = Date.now(), monotonic = 0;
+    t.mock.method(Date, "now", () => clock);
+    t.mock.method(performance, "now", () => monotonic);
+    const metrics = startCallMetrics({ enabled: true, queueDetails: true,
+        endpoint: "http://127.0.0.1:" + receiver.address().port,
+        token: require("node:crypto").randomBytes(32).toString("hex"), revision: 1, catalog: [] });
+    t.after(() => { metrics.stop(); receiver.close(); });
+    clock += 30000;
+    await metrics.flush();
     const row = { _id: 'long-job', number: 1, jobclass: 'CheckpointJob', status: 'pending', attempts_made: 3 };
     const collection = {
         findOneAndUpdate: async () => {
@@ -153,6 +171,11 @@ test("repeated cooperative handoffs record each successor without exhausting att
             async handle() {
                 command.requestStop();
                 assert.equal(QueueExecutionContext.drainSignal.aborted, true);
+                monotonic += generation === 2 ? 3700000 : 7;
+                if (generation === 2) {
+                    clock += 3700000;
+                    await metrics.flush();
+                }
                 return generation < 2 ? this.handoff() : undefined;
             }
         };
@@ -160,7 +183,19 @@ test("repeated cooperative handoffs record each successor without exhausting att
         assert.equal(row.status, generation < 2 ? 'pending' : 'finished');
         assert.equal(row.failed_attempts, 0);
         assert.equal(row.attempts_made, generation < 2 ? 3 : 4);
+        if (generation === 1) {
+            clock += 30000;
+            await metrics.flush();
+            assert.deepEqual(sent.at(-1).jobs[0].slice(0, 9), [2,2,0,0,0,0,0,2,0]);
+        }
     }
+    clock += 30000;
+    await metrics.flush();
+    const final = sent.at(-1);
+    assert.deepEqual(final.jobs[0].slice(0, 9), [2,1,0,0,0,0,0,0,0]);
+    assert.equal(final.jobs[0][10], 3700000000);
+    assert.equal(final.jobs[0][26], 1);
+    assert.ok(sent.at(-2).gaps > 0);
     assert.equal(row.handoff_count, 2);
     assert.deepEqual(row.handoffs.map(item => item.sequence), [1, 2]);
     assert.equal(row.handoffs[0].to.generation, row.handoffs[1].from.generation);

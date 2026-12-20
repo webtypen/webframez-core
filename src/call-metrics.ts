@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { request } from "node:https";
 import { request as localRequest } from "node:http";
 import { performance } from "node:perf_hooks";
+import { observeQueueAttempts } from "./Hooks/QueueTiming";
 import { observeApiCalls } from "./Hooks/ApiTiming";
 import { EnvironmentLoad, validScope, type LoadOptions, type SocketSample } from "./Hooks/EnvironmentLoad";
 import { currentEnvironment, observeRequests } from "./Hooks/RequestTiming";
@@ -15,6 +16,7 @@ export const upperMs = Object.freeze([1, 5, 10, 25, 50, 100, 250, 500, 1000, 250
 export interface CallMetricsOptions {
     enabled?: boolean;
     environmentLoad?: LoadOptions;
+    queueDetails?: boolean;
     existingCallMetricsEnabled?: boolean;
     endpoint: string;
     token: string;
@@ -26,8 +28,10 @@ const period = 30000;
 const layers = ["http.request", "route.handler", "queue.job", "api.function"] as const;
 let active = false;
 
+export const queueDetailsVersion = 1;
+
 function post(url: URL, token: string, body: string) {
-    return new Promise<string | false>((resolve) => {
+    return new Promise<{ load: string; queue: boolean } | false>((resolve) => {
         const send = url.protocol === "https:" ? request : localRequest;
         const req = send(
             url,
@@ -42,7 +46,7 @@ function post(url: URL, token: string, body: string) {
                 },
             },
             (res) => {
-                resolve(res.statusCode === 200 && res.headers["x-wfz-calls"] === "1" ? String(res.headers["x-wfz-load"] || "base") : false);
+                resolve(res.statusCode === 200 && res.headers["x-wfz-calls"] === "1" ? { load: String(res.headers["x-wfz-load"] || "base"), queue: res.headers["x-wfz-queue"] === "1" } : false);
                 res.destroy();
             },
         );
@@ -53,7 +57,7 @@ function post(url: URL, token: string, body: string) {
             resolve(false);
         });
         req.end(body);
-    }).catch(() => false);
+    }).catch(() => false as const);
 }
 
 export function startCallMetrics(options: CallMetricsOptions) {
@@ -75,6 +79,9 @@ export function startCallMetrics(options: CallMetricsOptions) {
         catalog.some((k) => !/^(http\.request|route\.handler|queue\.job|api\.function):[A-Za-z_][A-Za-z0-9_.@-]{0,95}$/.test(k))
     )
         throw new Error("Invalid call metrics configuration");
+    const queue = options.queueDetails === true;
+    if (queue && (catalog.includes("queue.job:other") || catalog.filter(k => k.startsWith("queue.job:")).length > 16))
+        throw Error("Invalid queue catalog");
     const load = options.environmentLoad;
     const mask = (load?.http ? 1 : 0) | (load?.sockets ? 2 : 0);
     const key = load?.key || "";
@@ -87,9 +94,9 @@ export function startCallMetrics(options: CallMetricsOptions) {
         const [layer, key] = entry.split(":");
         ids[layers.findIndex(name => name === layer)].set(key, index + 4);
     });
-    const starts = new Map<string, { at: number; key: unknown }>();
+    const starts = new Map<string, { at: number; key: unknown; bound?: boolean }>();
     const count = (n: number) => Math.min(2147483647, n);
-    const windowAt = (slot: number, previous?: EnvironmentLoad) => ({ load: mask ? new EnvironmentLoad(previous) : undefined, slot, rows: [] as number[][], overflow: 0, samples: 0 });
+    const windowAt = (slot: number, previous?: EnvironmentLoad) => ({ jobs: queue ? new Map<number, number[]>() : undefined, load: mask ? new EnvironmentLoad(previous) : undefined, slot, rows: [] as number[][], overflow: 0, samples: 0 });
     let current = windowAt(Math.floor(Date.now() / period));
     let pending: ReturnType<typeof windowAt> | undefined;
     let drops = 0, gaps = 0;
@@ -184,10 +191,59 @@ export function startCallMetrics(options: CallMetricsOptions) {
                 starts.delete(context.operationId);
                 const failed = phase === "error" || Number(context.attributes?.["http.response.status_code"]) >= 500;
                 record(2, start.key, performance.now() - start.at, failed);
+                // Old or custom producers cannot attest a durable outcome.
+                if (queue && !start.bound) current.jobs = undefined;
             })
         ),
     ];
-    let negotiated = false;
+    if (queue) observeQueueAttempts((operation, { wait, previous }) => {
+        const start = starts.get(operation);
+        if (!start || start.bound) return;
+        start.bound = true;
+        const id = typeof start.key === "string" ? ids[2].get(start.key) ?? 2 : 2;
+        let settled = false;
+        return outcome => {
+            if (closed || settled) return;
+            settled = true;
+            const slot = Math.floor(Date.now() / period);
+            advance(slot);
+            if (!outcome || slot < current.slot) {
+                current.jobs = undefined;
+                return;
+            }
+            const jobs = current.jobs;
+            if (!jobs) return;
+            let row = jobs.get(id);
+            if (!row) {
+                row = Array<number>(41).fill(0);
+                row[0] = id;
+                jobs.set(id, row);
+            }
+            row[1]++;
+            row[2] += Number(outcome === "failed" || outcome === "retry" || outcome === "recovered");
+            row[3] += Number(previous === "failed");
+            row[4] += Number(outcome === "retry");
+            row[5] += Number(outcome === "failed");
+            row[6] += Number(outcome === "recovered");
+            row[7] += Number(outcome === "handoff");
+            row[8] += Number(outcome === "rescheduled");
+            // Reuse the lifecycle start. The settlement boundary includes error handling and storage.
+            const us = Math.round((performance.now() - start.at) * 1000);
+            row[9] += us;
+            row[10] = Math.max(row[10], us);
+            let bucket = 0;
+            while (us > upperMs[bucket] * 1000) bucket++;
+            row[13 + bucket]++;
+            if (wait !== undefined) {
+                row[11] += wait;
+                row[12]++;
+                bucket = 0;
+                while (wait > upperMs[bucket]) bucket++;
+                row[27 + bucket]++;
+            }
+        };
+    });
+    let negotiated = false, queueNegotiated = false;
 
     async function sendPending() {
         for (const [key, start] of starts)
@@ -199,21 +255,34 @@ export function startCallMetrics(options: CallMetricsOptions) {
         advance(now);
         if (!pending || now <= pending.slot) return;
 
-        const { slot, rows, overflow, samples, load: detail } = pending;
+        const { slot, rows, overflow, samples, jobs, load: detail } = pending;
         pending = undefined;
         const batch = { v: 1, catalog: catalogHash, revision, slot, drops, gaps, overflow, rows: rows.filter(Boolean) };
         drops = gaps = 0;
         let body = JSON.stringify(batch);
+        let payload: typeof batch & { jobs?: number[][] } = batch;
+        if (jobs && queueNegotiated) {
+            const values = [...jobs.values()];
+            if (values.every(row => row.every(n => Number.isSafeInteger(n) && n >= 0 && n < 2 ** 46))) {
+                const extended = { ...batch, jobs: values };
+                const wire = JSON.stringify(extended);
+                if (wire.length <= 16384) {
+                    payload = extended;
+                    body = wire;
+                }
+            }
+        }
         if (detail && negotiated) {
             const load = { keyId, ...detail.encode(key, mask) };
             const valid = (row: number[]) => row.every(n => Number.isSafeInteger(n) && n >= 0 && n < 2 ** 44);
             if (valid(load.unknown) && valid(load.other) && load.top.every(([, row]) => valid(row))) {
-                const extended = JSON.stringify({ ...batch, load });
+                const extended = JSON.stringify({ ...payload, load });
                 if (extended.length <= 16384) body = extended;
             }
         }
         const ack = body.length <= 16384 && (await post(url, token, body) || (!closed && await post(url, token, body)));
-        negotiated = !!mask && ack === "1-" + keyId;
+        negotiated = !!mask && !!ack && ack.load === "1-" + keyId;
+        queueNegotiated = queue && !!ack && ack.queue;
         if (ack) return;
         gaps = count(gaps + batch.gaps + 1);
         drops = count(drops + batch.drops + samples);
@@ -258,6 +327,7 @@ export function startCallMetrics(options: CallMetricsOptions) {
             off.forEach((f) => f());
             observeApiCalls();
             observeRequests();
+            if (queue) observeQueueAttempts();
             starts.clear();
             current.rows.length = 0;
             pending = undefined;

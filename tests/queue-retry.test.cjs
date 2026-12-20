@@ -201,3 +201,54 @@ test('queue execution contexts are detached snapshots and concurrent jobs remain
     })));
     assert.equal(QueueExecutionContext.capture(), undefined);
 });
+
+test('negotiated worker settlement windows separate eligibility, retry and terminal states', async t => {
+    const { startCallMetrics } = require('../call-metrics');
+    const { eligibility } = require('../dist/Hooks/QueueTiming');
+    const { randomBytes } = require('node:crypto');
+    const sent = [];
+    const receiver = require('node:http').createServer(async (req, res) => {
+        let wire = '';
+        for await (const chunk of req) wire += chunk;
+        sent.push(JSON.parse(wire));
+        res.writeHead(200, { 'x-wfz-calls': '1', 'x-wfz-queue': '1' }).end();
+    });
+    await new Promise(resolve => receiver.listen(0, '127.0.0.1', resolve));
+    t.after(() => receiver.close());
+    t.mock.timers.enable({ apis: ['Date'], now: start });
+    configuration(t);
+    const options = { enabled: true, queueDetails: true, endpoint: 'http://127.0.0.1:' + receiver.address().port,
+        token: randomBytes(32).toString('hex'), revision: 1, catalog: ['queue.job:PaymentJob'] };
+    assert.throws(() => startCallMetrics({ ...options, catalog: Array.from({length:17}, (_, i) => 'queue.job:J' + i) }));
+    const exporter = startCallMetrics(options);
+    t.after(() => exporter.stop());
+    async function flush() { t.mock.timers.tick(30000); await exporter.flush(); return sent.at(-1); }
+    assert.equal((await flush()).jobs, undefined);
+    let calls = 0;
+    class Handler extends BaseQueueJob {
+        async handle() {
+            if (++calls === 1) throw Object.assign(new Error('private-detail'), { retryable: true });
+            if (calls === 3) throw Object.assign(new Error('permanent'), { retryable: false });
+        }
+    }
+    const h = harness(t, 'console', Handler, { not_before: new Date(+start + 29950) });
+    await h.run();
+    const first = await flush();
+    assert.equal(first.rows[0][1], 1);
+    assert.deepEqual(first.jobs[0].slice(0, 9), [4,1,1,0,1,0,0,0,0]);
+    assert.deepEqual(first.jobs[0].slice(11,13), [50,1]);
+    t.mock.timers.tick(17);
+    await h.run();
+    const next = await flush();
+    assert.deepEqual(next.jobs[0].slice(0, 9), [4,1,0,1,0,0,0,0,0]);
+    assert.deepEqual(next.jobs[0].slice(11,13), [17,1]);
+    assert.equal(next.jobs[0][9], next.jobs[0][10]);
+    Object.assign(h.row(), {status:'pending', not_before:null});
+    await h.run();
+    const last = await flush();
+    assert.deepEqual(last.jobs[0].slice(0, 9), [4,1,1,0,0,1,0,0,0]);
+    assert.equal(last.jobs[0][12], 0);
+    assert.deepEqual((await flush()).jobs, []);
+    assert.equal(eligibility({ created_at:start, started_at:new Date(+start+5000), executions:[{}, {status:'running'}] }).wait, undefined);
+    for (const text of ['PaymentJob', 'private-detail', 'permanent', options.token]) assert.ok(!JSON.stringify(sent).includes(text));
+});
