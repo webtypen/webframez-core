@@ -547,6 +547,7 @@ class RouterFacade {
                 }
                 return errorResult;
             }
+            (0, RequestTiming_1.bindTimingRequest)(request);
             if (res && typeof res.once === "function")
                 (0, Request_1.bindRequestSignal)(request, res);
             if (res === null || res === void 0 ? void 0 : res.destroyed)

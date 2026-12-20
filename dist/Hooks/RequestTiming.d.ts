@@ -1,5 +1,8 @@
 type Observer = (layer: 0 | 1, key: string, ms: number, failed: boolean, wait: number, queries: number, completed: number) => void;
-export declare function observeRequests(next?: Observer): void;
+export declare function bindTimingRequest(request: object): void;
+export declare function setRequestEnvironment(request: object, envRef: string): void;
+export declare function currentEnvironment(): string | undefined;
+export declare function observeRequests(next?: Observer, track?: boolean): void;
 export declare function startHandlerTiming(key: string): void;
 export declare function finishRequestTiming(failed: boolean, handlerFailed?: boolean): void;
 export declare function withRequestTiming<T>(run: () => T): T;

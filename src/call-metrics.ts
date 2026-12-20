@@ -3,15 +3,18 @@ import { request } from "node:https";
 import { request as localRequest } from "node:http";
 import { performance } from "node:perf_hooks";
 import { observeApiCalls } from "./Hooks/ApiTiming";
-import { observeRequests } from "./Hooks/RequestTiming";
+import { EnvironmentLoad, validScope, type LoadOptions, type SocketSample } from "./Hooks/EnvironmentLoad";
+import { currentEnvironment, observeRequests } from "./Hooks/RequestTiming";
 import { WebframezHooks } from "./Hooks/WebframezHooks";
 
-export { refineApiCall } from "./Hooks/ApiTiming";
+export { setRequestEnvironment } from "./Hooks/RequestTiming";
+export { refineApiCall, timeApiCall as timeRegisteredApiCall } from "./Hooks/ApiTiming";
 
 export const upperMs = Object.freeze([1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000, Infinity] as const);
 
 export interface CallMetricsOptions {
     enabled?: boolean;
+    environmentLoad?: LoadOptions;
     existingCallMetricsEnabled?: boolean;
     endpoint: string;
     token: string;
@@ -24,7 +27,7 @@ const layers = ["http.request", "route.handler", "queue.job", "api.function"] as
 let active = false;
 
 function post(url: URL, token: string, body: string) {
-    return new Promise<boolean>((resolve) => {
+    return new Promise<string | false>((resolve) => {
         const send = url.protocol === "https:" ? request : localRequest;
         const req = send(
             url,
@@ -39,7 +42,7 @@ function post(url: URL, token: string, body: string) {
                 },
             },
             (res) => {
-                resolve(res.statusCode === 200 && res.headers["x-wfz-calls"] === "1");
+                resolve(res.statusCode === 200 && res.headers["x-wfz-calls"] === "1" ? String(res.headers["x-wfz-load"] || "base") : false);
                 res.destroy();
             },
         );
@@ -72,7 +75,12 @@ export function startCallMetrics(options: CallMetricsOptions) {
         catalog.some((k) => !/^(http\.request|route\.handler|queue\.job|api\.function):[A-Za-z_][A-Za-z0-9_.@-]{0,95}$/.test(k))
     )
         throw new Error("Invalid call metrics configuration");
+    const load = options.environmentLoad;
+    const mask = (load?.http ? 1 : 0) | (load?.sockets ? 2 : 0);
+    const key = load?.key || "";
+    if (mask && !/^[0-9a-f]{64}$/.test(key)) throw Error("Invalid environment pseudonym key");
     active = true;
+    const keyId = mask ? createHash("sha256").update(key).digest("hex").slice(0, 16) : "";
     const catalogHash = createHash("sha256").update(JSON.stringify(catalog)).digest("hex");
     const ids = layers.map(() => new Map<string, number>());
     catalog.forEach((entry, index) => {
@@ -81,7 +89,7 @@ export function startCallMetrics(options: CallMetricsOptions) {
     });
     const starts = new Map<string, { at: number; key: unknown }>();
     const count = (n: number) => Math.min(2147483647, n);
-    const windowAt = (slot: number) => ({ slot, rows: [] as number[][], overflow: 0, samples: 0 });
+    const windowAt = (slot: number, previous?: EnvironmentLoad) => ({ load: mask ? new EnvironmentLoad(previous) : undefined, slot, rows: [] as number[][], overflow: 0, samples: 0 });
     let current = windowAt(Math.floor(Date.now() / period));
     let pending: ReturnType<typeof windowAt> | undefined;
     let drops = 0, gaps = 0;
@@ -100,8 +108,8 @@ export function startCallMetrics(options: CallMetricsOptions) {
             gaps = count(gaps + skipped);
             drops = count(drops + current.samples);
         }
-        pending = skipped ? windowAt(slot - 1) : current;
-        current = windowAt(slot);
+        pending = skipped ? windowAt(slot - 1, current.load) : current;
+        current = windowAt(slot, current.load);
     }
 
     const record = (layer: number, key: unknown, ms: number, error: boolean, wait = 0, ops = 0, completed = Date.now()) => {
@@ -111,8 +119,14 @@ export function startCallMetrics(options: CallMetricsOptions) {
             return;
         }
         advance(slot);
+        const us = Math.round(ms * 1000);
         const { rows } = current;
         const id = typeof key === "string" && key.length <= 96 ? ids[layer].get(key) : undefined;
+        if ((mask & 1) && layer !== 2 && (layer !== 1 || id !== undefined)) {
+            const scope = currentEnvironment();
+            if (layer !== 1) current.load!.request(scope, layer === 3, us, error);
+            if (scope && id !== undefined && layer !== 0) current.load!.hit(scope, id);
+        }
         if (id === undefined) current.overflow = count(current.overflow + 1);
         const index = id ?? layer;
         let row = rows[index];
@@ -127,14 +141,33 @@ export function startCallMetrics(options: CallMetricsOptions) {
             return;
         }
         row[1] += Number(error);
-        row[2] += Math.round(ms * 1000);
+        row[2] += us;
         row[3] += Math.round(wait * 1000);
         row[4] += ops;
         row[bucket]++;
         current.samples++;
     };
     observeApiCalls((key, ms, error) => record(3, key, ms, error));
-    observeRequests(record);
+    observeRequests(record, !!(mask & 1));
+
+    function connectSocket(identity: string) {
+        let scope = validScope(identity) ? identity : "unknown";
+        let ended = false;
+        function sample(kind: SocketSample, value = 1, bytes = 0) {
+            if (ended || closed) return;
+            const slot = Math.floor(Date.now() / period);
+            advance(slot);
+            if (slot < current.slot && kind !== "open" && kind !== "close") {
+                drops = count(drops + 1);
+                return;
+            }
+            scope = current.load!.socket(scope, kind, value, bytes);
+            if (kind === "close") ended = true;
+        }
+        sample("open");
+        return sample;
+    }
+
     const off = [
         WebframezHooks.on("queue.job.start", ({ context }) => {
             if (starts.size >= 4096) {
@@ -154,6 +187,8 @@ export function startCallMetrics(options: CallMetricsOptions) {
             })
         ),
     ];
+    let negotiated = false;
+
     async function sendPending() {
         for (const [key, start] of starts)
             if (performance.now() - start.at > 3600000) {
@@ -164,12 +199,22 @@ export function startCallMetrics(options: CallMetricsOptions) {
         advance(now);
         if (!pending || now <= pending.slot) return;
 
-        const { slot, rows, overflow, samples } = pending;
+        const { slot, rows, overflow, samples, load: detail } = pending;
         pending = undefined;
         const batch = { v: 1, catalog: catalogHash, revision, slot, drops, gaps, overflow, rows: rows.filter(Boolean) };
         drops = gaps = 0;
-        const body = JSON.stringify(batch);
-        if (body.length <= 16384 && ((await post(url, token, body)) || (!closed && (await post(url, token, body))))) return;
+        let body = JSON.stringify(batch);
+        if (detail && negotiated) {
+            const load = { keyId, ...detail.encode(key, mask) };
+            const valid = (row: number[]) => row.every(n => Number.isSafeInteger(n) && n >= 0 && n < 2 ** 44);
+            if (valid(load.unknown) && valid(load.other) && load.top.every(([, row]) => valid(row))) {
+                const extended = JSON.stringify({ ...batch, load });
+                if (extended.length <= 16384) body = extended;
+            }
+        }
+        const ack = body.length <= 16384 && (await post(url, token, body) || (!closed && await post(url, token, body)));
+        negotiated = !!mask && ack === "1-" + keyId;
+        if (ack) return;
         gaps = count(gaps + batch.gaps + 1);
         drops = count(drops + batch.drops + samples);
     }
@@ -205,6 +250,7 @@ export function startCallMetrics(options: CallMetricsOptions) {
     schedule();
     return {
         flush,
+        connectSocket: mask & 2 ? connectSocket : undefined,
         stop() {
             if (closed) return;
             closed = true;

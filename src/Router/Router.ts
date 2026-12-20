@@ -4,7 +4,7 @@ import { normalizeBasename } from "../routing";
 import { IncomingMessage, ServerResponse } from "http";
 import { Response } from "./Response";
 import { bindRequestSignal, Request } from "./Request";
-import { finishRequestTiming, startHandlerTiming, startTiming, timingAttributes, withRequestTiming } from "../Hooks/RequestTiming";
+import { bindTimingRequest, finishRequestTiming, startHandlerTiming, startTiming, timingAttributes, withRequestTiming } from "../Hooks/RequestTiming";
 import querystring from "querystring";
 import url from "url";
 import { ErrorHandler } from "../ErrorHandling/ErrorHandler";
@@ -657,6 +657,7 @@ class RouterFacade {
             return errorResult;
         }
 
+        bindTimingRequest(request);
         if (res && typeof res.once === "function") bindRequestSignal(request, res);
         if (res?.destroyed) return;
         return DataActivity.withRequest(request, () => DataActivity.withContext({ requestId: httpOperationId },
