@@ -1,0 +1,25 @@
+name: Isolated Core release checks
+on:
+  push:
+    branches: [codex/queue-ci-133-1221]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !**/.npmrc
+            !/.npmrc
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npm run build
+      - run: npm test
+      - run: npm pack --dry-run --silent
