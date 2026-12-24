@@ -7,6 +7,7 @@ export interface CallMetricsOptions {
     environmentLoad?: LoadOptions;
     queueDetails?: boolean;
     queuePressure?: boolean;
+    queueProducer?: boolean;
     queueDepth?: boolean;
     queueOnly?: boolean;
     existingCallMetricsEnabled?: boolean;

@@ -19,6 +19,7 @@ export interface CallMetricsOptions {
     environmentLoad?: LoadOptions;
     queueDetails?: boolean;
     queuePressure?: boolean;
+    queueProducer?: boolean;
     queueDepth?: boolean;
     queueOnly?: boolean;
     existingCallMetricsEnabled?: boolean;
@@ -38,7 +39,7 @@ export const queueDetailsVersion = 1;
 export const queuePressureVersion = 1;
 
 function post(url: URL, token: string, body: string) {
-    return new Promise<{ load: string; pressure: boolean; queue: boolean } | false>((resolve) => {
+    return new Promise<{ load: string; producer: boolean; pressure: boolean; queue: boolean } | false>((resolve) => {
         const send = url.protocol === "https:" ? request : localRequest;
         const req = send(
             url,
@@ -53,7 +54,7 @@ function post(url: URL, token: string, body: string) {
                 },
             },
             (res) => {
-                resolve(res.statusCode === 200 && res.headers["x-wfz-calls"] === "1" ? { load: String(res.headers["x-wfz-load"] || "base"), pressure: res.headers["x-wfz-pressure"] === "1", queue: res.headers["x-wfz-queue"] === "1" } : false);
+                resolve(res.statusCode === 200 && res.headers["x-wfz-calls"] === "1" ? { load: String(res.headers["x-wfz-load"] || "base"), producer: res.headers["x-wfz-producer"] === "1", pressure: res.headers["x-wfz-pressure"] === "1", queue: res.headers["x-wfz-queue"] === "1" } : false);
                 res.destroy();
             },
         );
@@ -89,6 +90,8 @@ export function startCallMetrics(options: CallMetricsOptions) {
     const queue = options.queueDetails === true;
     if (queue && (catalog.includes("queue.job:other") || catalog.filter(k => k.startsWith("queue.job:")).length > 16))
         throw Error("Invalid queue catalog");
+    const producer = options.queueProducer === true;
+    if (producer && (queue || !options.environmentLoad)) throw Error("Invalid API producer configuration");
     const pressureEnabled = queue && options.queuePressure === true;
     const queueOnly = options.queueOnly === true;
     if (queueOnly && (!queue || options.environmentLoad || catalog.some(k => !k.startsWith("queue.job:"))))
@@ -108,6 +111,7 @@ export function startCallMetrics(options: CallMetricsOptions) {
     const starts = new Map<string, { at: number; key: unknown; bound?: boolean }>();
     const count = (n: number) => Math.min(2147483647, n);
     const windowAt = (slot: number, previous?: EnvironmentLoad) => ({
+        producer: producer ? 0 : undefined,
         pressure: pressureEnabled ? Array<number>(33).fill(0) : undefined,
         jobs: queue ? new Map<number, number[]>() : undefined, load: mask ? new EnvironmentLoad(previous) : undefined, slot, rows: [] as number[][], overflow: 0, samples: 0 });
     let current = windowAt(Math.floor(Date.now() / period));
@@ -129,7 +133,10 @@ export function startCallMetrics(options: CallMetricsOptions) {
             drops = count(drops + current.samples);
         }
         pending = skipped ? windowAt(slot - 1, current.load) : current;
-        if (skipped) pending.pressure = undefined;
+        if (skipped) {
+            pending.pressure = undefined;
+            pending.producer = undefined;
+        }
         current = windowAt(slot, current.load);
     }
 
@@ -279,6 +286,18 @@ export function startCallMetrics(options: CallMetricsOptions) {
             row[pressureCounters[event]]++;
         }
     }, options.queueDepth === true);
+    // API producers have no worker lifecycle. Never import lifetime snapshots or attempt totals.
+    if (producer) observePressure(event => {
+        if (event !== "coalesced") return;
+        const slot = Math.floor(Date.now() / period);
+        advance(slot);
+        if (slot < current.slot) {
+            drops = count(drops + 1);
+            return;
+        }
+        if (current.producer !== undefined) current.producer++;
+    });
+    let producerNegotiated = false;
     let negotiated = false, queueNegotiated = false, pressureNegotiated = false;
 
     async function sendPending() {
@@ -291,12 +310,12 @@ export function startCallMetrics(options: CallMetricsOptions) {
         advance(now);
         if (!pending || now <= pending.slot) return;
 
-        const { slot, rows, overflow, samples, jobs, pressure, load: detail } = pending;
+        const { slot, rows, overflow, samples, jobs, pressure, producer: merged, load: detail } = pending;
         pending = undefined;
         const batch = { v: 1, catalog: catalogHash, revision, slot, drops, gaps, overflow, rows: rows.filter(Boolean) };
         drops = gaps = 0;
         let body = JSON.stringify(batch);
-        let payload: typeof batch & { jobs?: number[][]; pressure?: number[] } = batch;
+        let payload: typeof batch & { jobs?: number[][]; pressure?: number[]; producer?: number } = batch;
         if (jobs && queueNegotiated) {
             const values = [...jobs.values()];
             if (values.every(row => row.every(n => Number.isSafeInteger(n) && n >= 0 && n < 2 ** 46))) {
@@ -316,6 +335,14 @@ export function startCallMetrics(options: CallMetricsOptions) {
                 body = wire;
             }
         }
+        if (producerNegotiated && merged !== undefined && Number.isSafeInteger(merged) && merged < 2 ** 44) {
+            const extended = { ...payload, producer: merged };
+            const wire = JSON.stringify(extended);
+            if (wire.length <= 16384) {
+                payload = extended;
+                body = wire;
+            }
+        }
         if (detail && negotiated) {
             const load = { keyId, ...detail.encode(key, mask) };
             const valid = (row: number[]) => row.every(n => Number.isSafeInteger(n) && n >= 0 && n < 2 ** 44);
@@ -328,6 +355,7 @@ export function startCallMetrics(options: CallMetricsOptions) {
         negotiated = !!mask && !!ack && ack.load === "1-" + keyId;
         queueNegotiated = queue && !!ack && ack.queue;
         pressureNegotiated = queueNegotiated && !!ack && ack.pressure;
+        producerNegotiated = negotiated && producer && !!ack && ack.producer;
         if (ack) return;
         gaps = count(gaps + batch.gaps + 1);
         drops = count(drops + batch.drops + samples);
@@ -375,7 +403,7 @@ export function startCallMetrics(options: CallMetricsOptions) {
                 observeRequests();
             }
             if (queue) observeQueueAttempts();
-            if (pressureEnabled) observePressure();
+            if (pressureEnabled || producer) observePressure();
             starts.clear();
             current.rows.length = 0;
             pending = undefined;
