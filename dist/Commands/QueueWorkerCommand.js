@@ -13,6 +13,12 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.QueueWorkerCommand = void 0;
+const QueueAutomationGate_1 = require("../Queue/QueueAutomationGate");
+const QueueDispatch_1 = require("../Queue/QueueDispatch");
+const QueueMonitor_1 = require("../Queue/QueueMonitor");
+const QueueManagedLease_1 = require("../Queue/QueueManagedLease");
+const QueuePolicy_1 = require("../Queue/QueuePolicy");
+const QueueIndexes_1 = require("../Queue/QueueIndexes");
 const QueueTiming_1 = require("../Hooks/QueueTiming");
 const QueueJobNotification_1 = require("../Queue/QueueJobNotification");
 const QueueExecutionContext_1 = require("../Queue/QueueExecutionContext");
@@ -52,6 +58,7 @@ class QueueWorkerCommand extends ConsoleCommand_1.ConsoleCommand {
         this.drain = new AbortController();
         this.generation = crypto_1.default.randomUUID();
         this.activeJobs = new Map();
+        this.automationGate = new QueueAutomationGate_1.QueueAutomationGate();
         this.automationRun = null;
         this.runtimeState = {};
         this.wakeWaiters = new Set();
@@ -323,40 +330,29 @@ class QueueWorkerCommand extends ConsoleCommand_1.ConsoleCommand {
             });
         });
     }
-    waitRun() {
+    waitRun(delay = 1000) {
         return __awaiter(this, void 0, void 0, function* () {
-            return new Promise((resolve) => __awaiter(this, void 0, void 0, function* () {
-                this.updateWorkerStatus({
-                    status: "waiting",
-                    status_at: new Date().toISOString(),
-                    current_job: null,
-                    current_job_number: null,
-                });
-                yield this.wait(1000);
-                resolve(true);
-            }));
+            this.updateWorkerStatus({
+                status: "waiting",
+                status_at: new Date().toISOString(),
+                current_job: null,
+                current_job_number: null,
+            });
+            yield this.wait(delay);
+            return true;
         });
     }
-    cancelRun(jobId) {
+    cancelRun(jobId, job) {
         return __awaiter(this, void 0, void 0, function* () {
-            return new Promise((resolve) => __awaiter(this, void 0, void 0, function* () {
-                const connection = yield DBConnection_1.DBConnection.getConnection();
-                yield DBConnection_1.DBConnection.documentStore(connection)
-                    .collection("queue_jobs")
-                    .updateOne({
-                    _id: jobId,
-                }, {
-                    $set: { status: "canceled" },
-                });
-                yield this.waitRun();
-                resolve(true);
-            }));
+            const connection = yield DBConnection_1.DBConnection.getConnection();
+            yield DBConnection_1.DBConnection.documentStore(connection).collection("queue_jobs").updateOne(Object.assign({ _id: jobId }, ((job === null || job === void 0 ? void 0 : job.queue_lease) ? { "queue_lease.token": job.queue_lease.token } : {})), (0, QueuePolicy_1.queueOutcome)(job || {}, { status: "canceled", ended_at: new Date() }));
+            return this.waitRun();
         });
     }
     updateWorkerStatus(values) {
-        var _a, _b, _c, _d;
+        var _a, _b, _c, _d, _e, _f;
         const jobs = [...this.activeJobs.values()];
-        values = Object.assign(Object.assign({}, values), { active_jobs: jobs, active_count: jobs.length, current_job: (_b = (_a = jobs[0]) === null || _a === void 0 ? void 0 : _a.id) !== null && _b !== void 0 ? _b : null, current_job_number: (_d = (_c = jobs[0]) === null || _c === void 0 ? void 0 : _c.number) !== null && _d !== void 0 ? _d : null });
+        values = Object.assign(Object.assign(Object.assign({}, values), (Config_1.Config.get("queue.monitoring") === true ? { queue_metrics: QueueMonitor_1.QueueMonitor.snapshot() } : {})), { concurrency: (_b = (_a = this.workerConfig) === null || _a === void 0 ? void 0 : _a.concurrency) !== null && _b !== void 0 ? _b : 1, active_jobs: jobs, active_count: jobs.length, current_job: (_d = (_c = jobs[0]) === null || _c === void 0 ? void 0 : _c.id) !== null && _d !== void 0 ? _d : null, current_job_number: (_f = (_e = jobs[0]) === null || _e === void 0 ? void 0 : _e.number) !== null && _f !== void 0 ? _f : null });
         if (jobs.length && values.status === "waiting")
             values.status = "running";
         if (this.stopping && values.status !== "stopped")
@@ -403,8 +399,8 @@ class QueueWorkerCommand extends ConsoleCommand_1.ConsoleCommand {
         return automation.payload || (options && options.payload)
             ? Object.assign(Object.assign({}, (automation.payload ? automation.payload : {})), (options && options.payload ? options.payload : {})) : null;
     }
-    createAutomationEntry(automation, type, value, options, executionIdentifier, executionKey, dueAt) {
-        return Object.assign(Object.assign({}, automation), { _execution: {
+    createAutomationEntry(automation, type, value, options, executionIdentifier, executionKey, dueAt, automationIndex = 0) {
+        return Object.assign(Object.assign({}, automation), { automationIndex, _execution: {
                 key: `${automation.jobclass}_${executionKey}${executionIdentifier ? "_" + executionIdentifier : ""}_${type === "every_x_secs" ? dueAt.valueOf() : dueAt.format("YYYY-MM-DD_HH:mm")}`,
                 type: type,
                 value: value,
@@ -419,6 +415,7 @@ class QueueWorkerCommand extends ConsoleCommand_1.ConsoleCommand {
             return null;
         }
         const out = [];
+        const seconds = [];
         const timezone = this.getWorkerTimezone();
         const now = until ? until.clone().tz(timezone) : (0, moment_timezone_1.default)().tz(timezone);
         const checkedSince = since ? since.clone().tz(timezone) : now.clone().startOf("minute").subtract(1, "millisecond");
@@ -434,10 +431,61 @@ class QueueWorkerCommand extends ConsoleCommand_1.ConsoleCommand {
                 continue;
             }
             for (const execution of (0, AutomationSchedule_1.getDueAutomationExecutions)(automation.executions, checkedSince, now, timezone, automation.identifier || null)) {
-                out.push(this.createAutomationEntry(automation, execution.type, execution.value, execution.options, execution.identifier, execution.executionKey, execution.dueAt));
+                // Run bounded sub-minute checks before longer scans due in the same pass.
+                const target = execution.type === "every_x_secs" && automation.probeTimeoutMs !== undefined ? seconds : out;
+                target.push(this.createAutomationEntry(automation, execution.type, execution.value, execution.options, execution.identifier, execution.executionKey, execution.dueAt, automationIndex));
             }
         }
-        return out;
+        return seconds.length ? seconds.concat(out) : out;
+    }
+    dispatchAutomation(connection, automation) {
+        return __awaiter(this, void 0, void 0, function* () {
+            if (!(yield this.automationGate.allows(automation, this.jobTypes[automation.jobclass], this.drain.signal, this.workerKey)))
+                return;
+            if (this.checkStop())
+                return;
+            const existingJob = yield DBConnection_1.DBConnection.documentStore(connection).collection("queue_jobs").findOne({
+                is_automated: true,
+                automation_key: automation._execution.key,
+            });
+            if (existingJob) {
+                return;
+            }
+            // Create the automation job
+            const now = (0, moment_timezone_1.default)().tz(this.workerConfig.timezone ? this.workerConfig.timezone : "Europe/Berlin");
+            const newJob = {
+                _id: yield DBConnection_1.DBConnection.objectId(crypto_1.default.createHash("sha256").update("queue-automation:" + automation._execution.key).digest("hex").slice(0, 24)),
+                jobclass: automation.jobclass,
+                number: yield this.getNextJobNumber(connection),
+                is_automated: true,
+                automation_key: automation._execution.key,
+                automation_execution: automation._execution,
+                payload: automation._execution.payload || null,
+                status: "pending",
+                priority: automation.priority || 0,
+                data: automation.data || {},
+                created_at: now.toDate(),
+                started_at: null,
+                ended_at: null,
+                executions: [],
+                worker: this.workerKey,
+            };
+            if (this.checkStop())
+                return;
+            const jobs = DBConnection_1.DBConnection.documentStore(connection).collection("queue_jobs");
+            const rule = (0, QueuePolicy_1.queueOptions)(automation.jobclass).deduplication;
+            if (rule)
+                return (0, QueueDispatch_1.dispatchGrouped)(jobs, newJob, rule);
+            try {
+                yield jobs.insertOne(newJob);
+            }
+            catch (error) {
+                // Concurrent replicas may schedule the same occurrence; the primary key arbitrates.
+                const existing = yield DBConnection_1.DBConnection.documentStore(connection).collection("queue_jobs").findOne({ _id: newJob._id });
+                if (!existing)
+                    throw error;
+            }
+        });
     }
     runAutomation() {
         return __awaiter(this, void 0, void 0, function* () {
@@ -468,45 +516,18 @@ class QueueWorkerCommand extends ConsoleCommand_1.ConsoleCommand {
                         if (!automation || !automation.jobclass || !automation._execution || !automation._execution.key) {
                             continue;
                         }
-                        const existingJob = yield DBConnection_1.DBConnection.documentStore(connection).collection("queue_jobs").findOne({
-                            is_automated: true,
-                            automation_key: automation._execution.key,
-                        });
-                        if (existingJob) {
-                            continue;
-                        }
-                        // Create the automation job
-                        const now = (0, moment_timezone_1.default)().tz(this.workerConfig.timezone ? this.workerConfig.timezone : "Europe/Berlin");
-                        const newJob = {
-                            _id: yield DBConnection_1.DBConnection.objectId(crypto_1.default.createHash("sha256").update("queue-automation:" + automation._execution.key).digest("hex").slice(0, 24)),
-                            jobclass: automation.jobclass,
-                            number: yield this.getNextJobNumber(connection),
-                            is_automated: true,
-                            automation_key: automation._execution.key,
-                            automation_execution: automation._execution,
-                            payload: automation._execution.payload || null,
-                            status: "pending",
-                            priority: automation.priority || 0,
-                            data: automation.data || {},
-                            created_at: now.toDate(),
-                            started_at: null,
-                            ended_at: null,
-                            executions: [],
-                            worker: this.workerKey,
-                        };
-                        if (this.checkStop())
-                            break;
                         try {
-                            yield DBConnection_1.DBConnection.documentStore(connection).collection("queue_jobs").insertOne(newJob);
+                            yield this.dispatchAutomation(connection, automation);
                         }
                         catch (error) {
-                            // Concurrent replicas may schedule the same occurrence; the primary key arbitrates.
-                            const existing = yield DBConnection_1.DBConnection.documentStore(connection).collection("queue_jobs").findOne({ _id: newJob._id });
-                            if (!existing)
-                                throw error;
+                            // A broken automation must not permanently stop this worker's scheduler.
+                            yield ErrorHandler_1.ErrorHandler.report(error, { scope: "command", source: "queue.worker.dispatch",
+                                metadata: { worker: this.workerKey, jobclass: automation.jobclass } });
                         }
                     }
-                    yield this.wait(5000);
+                    // Include probe time in the polling period instead of accumulating it on every tick.
+                    const elapsed = Math.max(0, Date.now() - now.valueOf());
+                    yield this.wait(Math.max(0, 5000 - elapsed));
                 }
             }
             catch (e) {
@@ -553,11 +574,33 @@ class QueueWorkerCommand extends ConsoleCommand_1.ConsoleCommand {
         return __awaiter(this, void 0, void 0, function* () {
             const connection = yield DBConnection_1.DBConnection.getConnection();
             this.updateWorkerStatus({ status: "waiting", current_job: null });
-            QueueWorkerCapacity_1.QueueWorkerCapacity.validate(this.workerConfig);
+            const classes = this.getWorkerJobclasses();
+            const plan = QueueWorkerCapacity_1.QueueWorkerCapacity.slots(this.workerConfig, classes);
+            for (const automation of this.getWorkerAutomation())
+                (0, QueueAutomationGate_1.validateAutomationOptions)(automation);
+            const coordinated = (0, QueuePolicy_1.validateQueueOptions)();
+            if (coordinated)
+                yield (0, QueueIndexes_1.verifyQueueIndexes)();
+            let sweep;
+            let recoveryTimer;
+            if (this.workerKey && (0, QueuePolicy_1.requiresManagedRecovery)(classes)) {
+                const jobs = DBConnection_1.DBConnection.documentStore(connection).collection("queue_jobs");
+                const worker = this.workerKey;
+                const recover = () => {
+                    if (sweep || this.stopping)
+                        return;
+                    sweep = (0, QueueManagedLease_1.recoverManagedJobs)(jobs, worker)
+                        .catch(error => ErrorHandler_1.ErrorHandler.report(error, { scope: "command", source: "queue.worker.recovery", metadata: { worker } }))
+                        .then(() => undefined)
+                        .finally(() => { sweep = undefined; });
+                };
+                recover();
+                recoveryTimer = setInterval(recover, Math.min(15000, ((_a = this.workerConfig.leaseSeconds) !== null && _a !== void 0 ? _a : 60) * 1000 / 3));
+            }
             this.automationRun = this.runAutomation();
             const monitor = setInterval(() => this.checkStop(), 1000);
             try {
-                const slots = Array.from({ length: (_a = this.workerConfig.concurrency) !== null && _a !== void 0 ? _a : 1 }, () => QueueExecutionContext_1.QueueExecutionContext.withDrainSignal(this.drain.signal, () => this.runSlot(connection))
+                const slots = plan.map(reserved => QueueExecutionContext_1.QueueExecutionContext.withDrainSignal(this.drain.signal, () => this.runSlot(connection, coordinated, reserved))
                     .catch(error => { this.requestStop(); throw error; }));
                 // Never exit while another slot is still persisting its outcome.
                 const results = yield Promise.allSettled(slots);
@@ -567,11 +610,19 @@ class QueueWorkerCommand extends ConsoleCommand_1.ConsoleCommand {
             }
             finally {
                 clearInterval(monitor);
+                if (recoveryTimer)
+                    clearInterval(recoveryTimer);
+                yield sweep;
             }
         });
     }
-    runSlot(connection) {
+    runSlot(connection, coordinated, reserved) {
+        var _a, _b, _c;
         return __awaiter(this, void 0, void 0, function* () {
+            const leaseSeconds = (_a = this.workerConfig.leaseSeconds) !== null && _a !== void 0 ? _a : 60;
+            const idleMax = (_b = this.workerConfig.maxIdleMs) !== null && _b !== void 0 ? _b : 1000;
+            const idleMin = (_c = this.workerConfig.minIdleMs) !== null && _c !== void 0 ? _c : Math.min(250, idleMax);
+            let idle = idleMin;
             while (true) {
                 const now = (0, moment_timezone_1.default)().tz(this.workerConfig.timezone ? this.workerConfig.timezone : "Europe/Berlin");
                 if (this.checkStop()) {
@@ -585,48 +636,38 @@ class QueueWorkerCommand extends ConsoleCommand_1.ConsoleCommand {
                 const executionKey = (0, moment_timezone_1.default)()
                     .tz(this.workerConfig.timezone ? this.workerConfig.timezone : "Europe/Berlin")
                     .format("YYYYMMDDHHmmss") + StringFunctions_1.StringFunctions.random(24);
-                const workerJobclasses = this.getWorkerJobclasses();
-                const jobUpdate = yield DBConnection_1.DBConnection.documentStore(connection)
-                    .collection("queue_jobs")
-                    .findOneAndUpdate({
+                const routed = this.getWorkerJobclasses();
+                if (reserved && routed && !routed.includes(reserved))
+                    throw new Error("Reserved queue class no longer routed: " + reserved);
+                const workerJobclasses = reserved ? [reserved] : routed;
+                const jobs = DBConnection_1.DBConnection.documentStore(connection).collection("queue_jobs");
+                const job = yield (0, QueueDispatch_1.claimJob)(jobs, {
                     status: "pending",
-                    jobclass: workerJobclasses && workerJobclasses.length > 0 ? { $in: workerJobclasses } : { $ne: null },
+                    jobclass: (workerJobclasses === null || workerJobclasses === void 0 ? void 0 : workerJobclasses.length) ? { $in: workerJobclasses } : { $ne: null },
                     worker: { $in: [null, this.workerKey] },
-                    $or: [
-                        {
-                            not_before: null,
-                        },
-                        {
-                            not_before: { $lte: now.toDate() },
-                        },
-                    ],
-                }, {
-                    $set: {
-                        status: "running",
-                        started_at: now.toDate(),
-                        worker: this.workerKey,
-                    },
-                }, {
-                    sort: { priority: -1, created_at: 1 },
-                    returnDocument: "after",
-                });
-                const job = jobUpdate;
+                    $or: [{ not_before: null }, { not_before: { $lte: now.toDate() } }],
+                }, { status: "running", started_at: now.toDate(), worker: this.workerKey, embedded_queue: false }, coordinated, leaseSeconds);
                 // A signal can arrive while the atomic claim is in flight. Return that claim before executing it.
                 if (this.checkStop()) {
                     if (job === null || job === void 0 ? void 0 : job._id)
-                        yield DBConnection_1.DBConnection.documentStore(connection).collection("queue_jobs").updateOne({ _id: job._id, status: "running", worker: this.workerKey }, { $set: { status: "pending", started_at: null } });
+                        yield DBConnection_1.DBConnection.documentStore(connection).collection("queue_jobs").updateOne(Object.assign({ _id: job._id, status: "running", worker: this.workerKey }, (job.queue_lease ? { "queue_lease.token": job.queue_lease.token } : {})), (0, QueuePolicy_1.queueOutcome)(job, { status: "pending", started_at: null }));
                     break;
                 }
                 if (!job || !job.jobclass || !job._id) {
                     this.currentJob = null;
                     if (job && job._id) {
-                        yield this.cancelRun(job._id);
+                        yield this.cancelRun(job._id, job);
                     }
                     else {
-                        yield this.waitRun();
+                        yield this.waitRun(idle);
+                        idle = Math.min(idleMax, idle * 2);
                     }
                     continue;
                 }
+                idle = idleMin;
+                const lease = job.queue_lease
+                    ? new QueueManagedLease_1.QueueManagedLease(jobs, job._id, job.queue_lease, leaseSeconds, this.drain.signal) : undefined;
+                const owned = () => { var _a; return (_a = lease === null || lease === void 0 ? void 0 : lease.filter()) !== null && _a !== void 0 ? _a : { _id: job._id }; };
                 this.activeJobs.set(String(job._id), { id: String(job._id), number: job.number });
                 try {
                     this.log(`Start Job #${job.number} - ${job.jobclass}` +
@@ -651,19 +692,11 @@ class QueueWorkerCommand extends ConsoleCommand_1.ConsoleCommand {
                         { key: executionKey, worker: this.workerKey, owner, status: "running", started_at: startedAt },
                         ...(job.executions && job.executions.length > 0 ? job.executions : []),
                     ];
-                    yield DBConnection_1.DBConnection.documentStore(connection)
-                        .collection("queue_jobs")
-                        .updateOne({ _id: job._id }, {
-                        $set: {
-                            started_at: startedAt,
-                            ended_at: null,
-                            first_started_at: job.first_started_at,
-                            attempts_made: job.attempts_made,
-                            failed_attempts: job.failed_attempts,
-                            executions: job.executions,
-                            handoffs: job.handoffs,
-                        },
+                    const startWrite = yield jobs.updateOne(owned(), {
+                        $set: Object.assign(Object.assign({}, (lease ? { "queue_lease.started": true } : {})), { started_at: startedAt, ended_at: null, first_started_at: job.first_started_at, attempts_made: job.attempts_made, failed_attempts: job.failed_attempts, executions: job.executions, handoffs: job.handoffs }),
                     });
+                    if (lease && (!startWrite.matchedCount || lease.lost))
+                        continue;
                     this.currentJob = {
                         _id: job._id.toString(),
                         execution_key: executionKey,
@@ -676,7 +709,7 @@ class QueueWorkerCommand extends ConsoleCommand_1.ConsoleCommand {
                     const jobType = this.jobTypes && this.jobTypes[job.jobclass] ? this.jobTypes[job.jobclass] : null;
                     const jobOperationId = WebframezHooks_1.WebframezHooks.createOperationId("job");
                     yield ErrorHandler_1.ErrorHandler.withContext({ scope: "job", operationId: jobOperationId, job: { id: String(job._id), number: job.number, jobclass: job.jobclass, worker: this.workerKey, instance: process.env.WEBFRAMEZ_QUEUE_INSTANCE, attempt: job.attempts_made } }, () => __awaiter(this, void 0, void 0, function* () {
-                        var _a;
+                        var _d;
                         yield WebframezHooks_1.WebframezHooks.emit("queue.job.start", {
                             operationId: jobOperationId,
                             parentOperationId: this.workerOperationId,
@@ -687,9 +720,13 @@ class QueueWorkerCommand extends ConsoleCommand_1.ConsoleCommand {
                             },
                         });
                         const settle = (0, QueueTiming_1.bindQueueAttempt)(jobOperationId, job);
+                        let acknowledging = false;
+                        const timing = { jobclass: job.jobclass, created_at: job.created_at, not_before: job.not_before };
                         try {
                             jobInstance = jobType ? new jobType() : null;
-                            retryPolicy = QueueRetryPolicy_1.QueueRetryPolicy.resolve(job.jobclass, jobType, yield ((_a = jobInstance === null || jobInstance === void 0 ? void 0 : jobInstance.retryPolicy) === null || _a === void 0 ? void 0 : _a.call(jobInstance, job)));
+                            retryPolicy = QueueRetryPolicy_1.QueueRetryPolicy.resolve(job.jobclass, jobType, yield ((_d = jobInstance === null || jobInstance === void 0 ? void 0 : jobInstance.retryPolicy) === null || _d === void 0 ? void 0 : _d.call(jobInstance, job)));
+                            if (lease === null || lease === void 0 ? void 0 : lease.lost)
+                                return;
                             if (job.retry_exhaustion_attempts)
                                 throw new QueueRetryLimitError_1.QueueRetryLimitError("Retry exhaustion finalization pending.");
                             QueueRetryPolicy_1.QueueRetryPolicy.assertCanRun(retryPolicy, job, previousAttempts, startedAt);
@@ -699,7 +736,14 @@ class QueueWorkerCommand extends ConsoleCommand_1.ConsoleCommand {
                             if (!jobType) {
                                 throw new Error(`QueueError: Invalid job-type ${job.jobclass}`);
                             }
-                            const result = yield ErrorHandler_1.ErrorHandler.withContext({ scope: "job", operationId: jobOperationId, job: { id: String(job._id), number: job.number, jobclass: job.jobclass, worker: this.workerKey, instance: process.env.WEBFRAMEZ_QUEUE_INSTANCE, attempt: job.attempts_made } }, () => QueueExecutionContext_1.QueueExecutionContext.run(job.execution_context, () => jobInstance.handle(job)));
+                            if (lease === null || lease === void 0 ? void 0 : lease.lost)
+                                return;
+                            const result = yield ErrorHandler_1.ErrorHandler.withContext({ scope: "job", operationId: jobOperationId, job: { id: String(job._id), number: job.number, jobclass: job.jobclass, worker: this.workerKey, instance: process.env.WEBFRAMEZ_QUEUE_INSTANCE, attempt: job.attempts_made } }, () => {
+                                var _a;
+                                return QueueExecutionContext_1.QueueExecutionContext.withDrainSignal((_a = lease === null || lease === void 0 ? void 0 : lease.signal) !== null && _a !== void 0 ? _a : this.drain.signal, () => QueueExecutionContext_1.QueueExecutionContext.run(job.execution_context, () => jobInstance.handle(job)));
+                            });
+                            if (lease === null || lease === void 0 ? void 0 : lease.lost)
+                                return;
                             const endedAt = new Date();
                             job.status = "finished";
                             job.ended_at = endedAt;
@@ -722,25 +766,27 @@ class QueueWorkerCommand extends ConsoleCommand_1.ConsoleCommand {
                                 job.ended_at = null;
                                 job.not_before = QueueRetryPolicy_1.QueueRetryPolicy.rescheduleAt(retryPolicy, job, job.attempts_made, result.__execute_again, endedAt);
                             }
+                            acknowledging = true;
                             if (jobNotification) {
                                 yield NotificationService_1.NotificationService.setChangingStatus(jobNotification, job.status === "pending" ? "pending" : "success");
                             }
-                            const successWrite = yield DBConnection_1.DBConnection.documentStore(connection)
-                                .collection("queue_jobs")
-                                .updateOne({ _id: job._id }, {
-                                $set: {
-                                    status: job.status,
-                                    ended_at: job.ended_at,
-                                    not_before: job.status === "pending" ? job.not_before : null,
-                                    executions: [...job.executions],
-                                    attempts_made: job.attempts_made,
-                                    handoffs: job.handoffs,
-                                    handoff_count: job.handoffs.length,
-                                },
-                            });
-                            settle === null || settle === void 0 ? void 0 : settle((successWrite === null || successWrite === void 0 ? void 0 : successWrite.matchedCount) === 0 ? undefined :
-                                job.executions[0].status === "handed_off" ? "handoff" :
-                                    job.status === "pending" ? "rescheduled" : "finished");
+                            if (lease === null || lease === void 0 ? void 0 : lease.lost)
+                                return;
+                            const successWrite = yield jobs.updateOne(owned(), (0, QueuePolicy_1.queueOutcome)(job, {
+                                status: job.status,
+                                ended_at: job.ended_at,
+                                not_before: job.status === "pending" ? job.not_before : null,
+                                executions: [...job.executions],
+                                attempts_made: job.attempts_made,
+                                handoffs: job.handoffs,
+                                handoff_count: job.handoffs.length,
+                            }, jobInstance.queueEmpty === true));
+                            if ((successWrite === null || successWrite === void 0 ? void 0 : successWrite.matchedCount) === 0)
+                                return;
+                            lease === null || lease === void 0 ? void 0 : lease.close();
+                            QueueMonitor_1.QueueMonitor.settled(timing, startedAt, job.status, false, jobInstance.queueEmpty === true);
+                            settle === null || settle === void 0 ? void 0 : settle(job.executions[0].status === "handed_off" ? "handoff" :
+                                job.status === "pending" ? "rescheduled" : "finished");
                             this.jobsSucceeded++;
                             if (result === null || result === void 0 ? void 0 : result.__queue_handoff)
                                 this.jobsHandedOff++;
@@ -758,6 +804,14 @@ class QueueWorkerCommand extends ConsoleCommand_1.ConsoleCommand {
                             this.log(`Finished Job #${job.number} - ${job.jobclass} - ${(job.executions[0].duration_ms / 1000).toFixed(2)}s`);
                         }
                         catch (e) {
+                            if (lease === null || lease === void 0 ? void 0 : lease.lost)
+                                return;
+                            if (lease && acknowledging) {
+                                yield lease.uncertainOutcome(timing.jobclass);
+                                yield ErrorHandler_1.ErrorHandler.report(e, { scope: "job", source: "queue.worker.acknowledgement",
+                                    job: { id: String(job._id), jobclass: timing.jobclass, worker: this.workerKey } });
+                                return;
+                            }
                             yield WebframezHooks_1.WebframezHooks.emit("queue.job.error", {
                                 operationId: jobOperationId,
                                 parentOperationId: this.workerOperationId,
@@ -779,6 +833,8 @@ class QueueWorkerCommand extends ConsoleCommand_1.ConsoleCommand {
                             const exhausted = retryPolicy && (e instanceof QueueRetryLimitError_1.QueueRetryLimitError
                                 || retryPolicy.retryOn !== "never" && (e === null || e === void 0 ? void 0 : e.retryable) !== false && (retryPolicy.retryOn === "all" || (e === null || e === void 0 ? void 0 : e.retryable) === true)
                                     && !retryAt);
+                            if (lease === null || lease === void 0 ? void 0 : lease.lost)
+                                return;
                             if (exhausted && (jobInstance === null || jobInstance === void 0 ? void 0 : jobInstance.onRetryExhausted) && (job.retry_exhaustion_attempts || 0) < retryPolicy.maxFinalizationAttempts) {
                                 job.retry_exhaustion_attempts = (job.retry_exhaustion_attempts || 0) + 1;
                                 try {
@@ -810,6 +866,8 @@ class QueueWorkerCommand extends ConsoleCommand_1.ConsoleCommand {
                                     executionKey: executionKey,
                                 },
                             });
+                            if (lease === null || lease === void 0 ? void 0 : lease.lost)
+                                return;
                             let notificationFailureStatusSaved = false;
                             if (jobNotification) {
                                 try {
@@ -832,6 +890,8 @@ class QueueWorkerCommand extends ConsoleCommand_1.ConsoleCommand {
                                     });
                                 }
                             }
+                            if (lease === null || lease === void 0 ? void 0 : lease.lost)
+                                return;
                             if (!recovered && !retryAt && !notificationFailureStatusSaved && job.notification_queue_job && job._notification) {
                                 try {
                                     const notificationFound = yield NotificationService_1.NotificationService.setQueueJobFailureStatus(job._notification, job.notification_key === QueueJobNotification_1.QueueJobNotification.key ? QueueJobNotification_1.QueueJobNotification.failure : errorMessage);
@@ -865,20 +925,22 @@ class QueueWorkerCommand extends ConsoleCommand_1.ConsoleCommand {
                             if (jobInstance) {
                                 job.executions[0].log = jobInstance.getLog();
                             }
-                            const failureWrite = yield DBConnection_1.DBConnection.documentStore(connection)
-                                .collection("queue_jobs")
-                                .updateOne({ _id: job._id }, {
-                                $set: {
-                                    status: job.status,
-                                    ended_at: job.ended_at,
-                                    not_before: job.not_before,
-                                    failed_attempts: job.failed_attempts,
-                                    retry_exhaustion_error: job.retry_exhaustion_error || null,
-                                    retry_exhaustion_attempts: job.retry_exhaustion_attempts || 0,
-                                    executions: [...job.executions],
-                                },
-                            });
-                            settle === null || settle === void 0 ? void 0 : settle((failureWrite === null || failureWrite === void 0 ? void 0 : failureWrite.matchedCount) === 0 ? undefined : recovered ? "recovered" : retryAt ? "retry" : "failed");
+                            if (lease === null || lease === void 0 ? void 0 : lease.lost)
+                                return;
+                            const failureWrite = yield jobs.updateOne(owned(), (0, QueuePolicy_1.queueOutcome)(job, {
+                                status: job.status,
+                                ended_at: job.ended_at,
+                                not_before: job.not_before,
+                                failed_attempts: job.failed_attempts,
+                                retry_exhaustion_error: job.retry_exhaustion_error || null,
+                                retry_exhaustion_attempts: job.retry_exhaustion_attempts || 0,
+                                executions: [...job.executions],
+                            }));
+                            if ((failureWrite === null || failureWrite === void 0 ? void 0 : failureWrite.matchedCount) === 0)
+                                return;
+                            lease === null || lease === void 0 ? void 0 : lease.close();
+                            QueueMonitor_1.QueueMonitor.settled(timing, startedAt, job.status, !!retryAt);
+                            settle === null || settle === void 0 ? void 0 : settle(recovered ? "recovered" : retryAt ? "retry" : "failed");
                             this.jobsFailed++;
                             this.log(recovered ? `Reconciled Job #${job.number} - ${job.jobclass} at retry exhaustion` : retryAt
                                 ? `Retry Job #${job.number} - ${job.jobclass} at ${retryAt.toISOString()} (attempt ${job.attempts_made}/${retryPolicy.maxAttempts}, error ${job.failed_attempts}/${retryPolicy.maxErrorRetries + 1})`
@@ -897,10 +959,12 @@ class QueueWorkerCommand extends ConsoleCommand_1.ConsoleCommand {
                     });
                 }
                 finally {
+                    lease === null || lease === void 0 ? void 0 : lease.close();
                     this.activeJobs.delete(String(job._id));
                     this.updateWorkerStatus({ status: "waiting" });
                 }
-                yield this.waitRun();
+                // Refill immediately. Yield to signals and other slots even with a synchronous adapter.
+                yield new Promise(resolve => setImmediate(resolve));
             }
         });
     }

@@ -1,3 +1,7 @@
+import { dispatchGrouped } from "./QueueDispatch";
+import { queueOptions, type QueueDispatchProbe } from "./QueuePolicy";
+import { QueueExecutionContext } from "./QueueExecutionContext";
+import { DBConnection } from "../Database/DBConnection";
 import { NotificationService } from "../Notifications/NotificationService";
 import { QueueJobNotification, type QueueJobNotificationData, type QueueJobNotificationOptions } from "./QueueJobNotification";
 import moment from "moment";
@@ -7,9 +11,13 @@ import type { QueueRetryOptions } from "./QueueRetryPolicy";
 export class BaseQueueJob {
     static notification?: QueueJobNotificationData;
     static retry?: Partial<QueueRetryOptions>;
+    /** Used by scheduled automations only. An explicit automation probe takes precedence. */
+    declare static shouldDispatch?: QueueDispatchProbe;
     /** @deprecated Previously unused. Configure static retry or queue.jobs instead. */
     attempts: number = 3;
     currentLog = "";
+    /** A handler may flag a completed scan with no work for monitoring and retention. */
+    queueEmpty?: boolean;
 
     async handle(job: any): Promise<any> {}
 
@@ -32,6 +40,15 @@ export class BaseQueueJob {
             for (let key in props) {
                 job[key] = props[key];
             }
+        }
+        const rule = queueOptions(this.name).deduplication;
+        if (rule && job.status === "pending" && !job._id && !job.notification_queue_job) {
+            const jobs = (await DBConnection.getDocumentStore()).collection("queue_jobs");
+            const row = await dispatchGrouped(jobs, {
+                ...props, jobclass: this.name, number: job.number, status: job.status, created_at: job.created_at,
+                _id: await DBConnection.objectId(), execution_context: QueueExecutionContext.capture(),
+            }, rule);
+            return DBConnection.mapDataToModel(QueueJob, row) as QueueJob;
         }
         await job.save();
         return job;

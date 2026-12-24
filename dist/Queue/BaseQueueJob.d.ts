@@ -1,12 +1,17 @@
+import { type QueueDispatchProbe } from "./QueuePolicy";
 import { type QueueJobNotificationData, type QueueJobNotificationOptions } from "./QueueJobNotification";
 import { QueueJob } from "./QueueJob";
 import type { QueueRetryOptions } from "./QueueRetryPolicy";
 export declare class BaseQueueJob {
     static notification?: QueueJobNotificationData;
     static retry?: Partial<QueueRetryOptions>;
+    /** Used by scheduled automations only. An explicit automation probe takes precedence. */
+    static shouldDispatch?: QueueDispatchProbe;
     /** @deprecated Previously unused. Configure static retry or queue.jobs instead. */
     attempts: number;
     currentLog: string;
+    /** A handler may flag a completed scan with no work for monitoring and retention. */
+    queueEmpty?: boolean;
     handle(job: any): Promise<any>;
     retryPolicy(job: any): Promise<Partial<QueueRetryOptions> | undefined>;
     /** Called once on terminal budget exhaustion. Return "finished" if reconciliation resolved the job. */

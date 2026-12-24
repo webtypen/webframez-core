@@ -13,6 +13,10 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.Queue = void 0;
+const QueueDispatch_1 = require("./QueueDispatch");
+const QueueMonitor_1 = require("./QueueMonitor");
+const QueuePolicy_1 = require("./QueuePolicy");
+const QueueIndexes_1 = require("./QueueIndexes");
 const NotificationService_1 = require("../Notifications/NotificationService");
 const QueueJobNotification_1 = require("./QueueJobNotification");
 const QueueHandoff_1 = require("./QueueHandoff");
@@ -33,8 +37,14 @@ class Queue {
     static enqueue(jobclass, props = {}) {
         return __awaiter(this, void 0, void 0, function* () {
             QueueJobsRegisty_1.QueueJobsRegisty.getJobOrFail(jobclass);
-            const jobs = yield this.collection(), id = props._id || crypto_1.default.randomUUID();
-            yield jobs.updateOne({ _id: id }, { $setOnInsert: Object.assign(Object.assign({}, props), { execution_context: QueueExecutionContext_1.QueueExecutionContext.capture(), _id: id, jobclass, status: "pending", created_at: new Date(), not_before: null, worker: null }) }, { upsert: true });
+            const jobs = yield this.collection();
+            const id = props._id || crypto_1.default.randomUUID();
+            const row = Object.assign(Object.assign({}, props), { execution_context: QueueExecutionContext_1.QueueExecutionContext.capture(), _id: id, jobclass, status: "pending", created_at: new Date(), not_before: null, worker: null });
+            const rule = (0, QueuePolicy_1.queueOptions)(jobclass).deduplication;
+            // An explicit ID already defines the caller's idempotency contract.
+            if (rule && !props._id)
+                return (0, QueueDispatch_1.dispatchGrouped)(jobs, row, rule);
+            yield jobs.updateOne({ _id: id }, { $setOnInsert: row }, { upsert: true });
             return jobs.findOne({ _id: id });
         });
     }
@@ -72,28 +82,33 @@ class Queue {
     }
     /** Independent bounded worker pool. Draining stops claims and lets active jobs finish. */
     static createWorker(jobclasses, options = {}) {
-        var _a, _b;
-        QueueWorkerCapacity_1.QueueWorkerCapacity.validate(options);
-        const concurrency = (_a = options.concurrency) !== null && _a !== void 0 ? _a : 1;
-        const intervalMs = (_b = options.intervalMs) !== null && _b !== void 0 ? _b : 1000;
-        if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 32 || !Number.isFinite(intervalMs) || intervalMs < 10) {
+        var _a;
+        const plan = QueueWorkerCapacity_1.QueueWorkerCapacity.slots(options, jobclasses);
+        const intervalMs = (_a = options.intervalMs) !== null && _a !== void 0 ? _a : 1000;
+        if (!Number.isFinite(intervalMs) || intervalMs < 10) {
             throw new Error("Invalid queue worker concurrency or polling interval.");
         }
         const controller = new AbortController();
         const drain = new AbortController();
-        const active = new Set();
+        const active = new Map();
         let stopped = false;
-        const tick = () => {
-            if (stopped || active.size >= concurrency)
+        const tick = (only) => {
+            if (stopped || active.size >= plan.length)
                 return;
             // Only slots admitted on this tick share lease recovery. Claims stay independent.
-            this.polls.set(controller.signal, {});
-            while (active.size < concurrency && QueueWorkerCapacity_1.QueueWorkerCapacity.available(options)) {
-                const work = QueueExecutionContext_1.QueueExecutionContext.withDrainSignal(drain.signal, () => this.runOnce(jobclasses, controller.signal))
+            const poll = {};
+            for (let index = 0; index < plan.length; index++) {
+                if (active.has(index) || only !== undefined && only !== index)
+                    continue;
+                if (!QueueWorkerCapacity_1.QueueWorkerCapacity.available(options))
+                    break;
+                const reserved = plan[index];
+                this.polls.set(controller.signal, { poll, refill: () => setImmediate(() => tick(index)) });
+                const work = QueueExecutionContext_1.QueueExecutionContext.withDrainSignal(drain.signal, () => this.runOnce(reserved ? [reserved] : jobclasses, controller.signal))
                     .catch(error => ErrorHandler_1.ErrorHandler.report(error, { scope: "job", source: "queue.embedded.poll" }))
                     .then(() => undefined)
-                    .finally(() => { active.delete(work); });
-                active.add(work);
+                    .finally(() => { active.delete(index); });
+                active.set(index, work);
             }
             this.polls.delete(controller.signal);
         };
@@ -107,14 +122,16 @@ class Queue {
                 drain.abort();
                 if (!graceful)
                     controller.abort();
-                yield Promise.all([...active]);
+                yield Promise.all([...active.values()]);
             }),
         };
     }
-    static recoverExpiredJobs() {
+    static recoverExpiredJobs(coordinated) {
         return __awaiter(this, void 0, void 0, function* () {
+            if (coordinated)
+                yield (0, QueueIndexes_1.verifyQueueIndexes)();
             const jobs = yield this.collection();
-            yield jobs.updateMany({ status: "running", embedded_queue: true, lease_until: { $lt: new Date() } }, { $set: { status: "pending", worker: null, recovered: true } });
+            yield jobs.updateMany({ status: "running", embedded_queue: true, lease_until: { $lt: new Date() } }, { $set: { status: "pending", worker: null, recovered: true }, $unset: { queue_slot: "" } });
             return jobs;
         });
     }
@@ -124,8 +141,10 @@ class Queue {
             const stopping = () => { var _a; return (signal === null || signal === void 0 ? void 0 : signal.aborted) || ((_a = QueueExecutionContext_1.QueueExecutionContext.drainSignal) === null || _a === void 0 ? void 0 : _a.aborted); };
             if (stopping())
                 return;
-            const poll = signal && this.polls.get(signal);
-            const recovery = (_a = poll === null || poll === void 0 ? void 0 : poll.jobs) !== null && _a !== void 0 ? _a : this.recoverExpiredJobs();
+            const coordinated = (0, QueuePolicy_1.validateQueueOptions)();
+            const slot = signal && this.polls.get(signal);
+            const poll = slot === null || slot === void 0 ? void 0 : slot.poll;
+            const recovery = (_a = poll === null || poll === void 0 ? void 0 : poll.jobs) !== null && _a !== void 0 ? _a : this.recoverExpiredJobs(coordinated);
             const joining = Boolean(poll === null || poll === void 0 ? void 0 : poll.jobs);
             if (poll)
                 poll.jobs = recovery;
@@ -135,19 +154,22 @@ class Queue {
                 return;
             const now = new Date();
             const token = crypto_1.default.randomUUID();
-            const claimed = yield jobs.findOneAndUpdate({ status: "pending", jobclass: { $in: jobclasses }, $or: [{ not_before: null }, { not_before: { $lte: now } }] }, { $set: { status: "running", worker: this.worker, embedded_queue: true, lease_token: token, lease_until: new Date(Date.now() + 60000), started_at: now } }, { sort: { priority: -1, created_at: 1 }, returnDocument: "after" });
-            const job = claimed;
+            const job = yield (0, QueueDispatch_1.claimJob)(jobs, {
+                status: "pending", jobclass: { $in: jobclasses },
+                $or: [{ not_before: null }, { not_before: { $lte: now } }],
+            }, {
+                status: "running", worker: this.worker, embedded_queue: true, lease_token: token,
+                lease_until: new Date(Date.now() + 60000), started_at: now,
+            }, coordinated);
             if (!job)
                 return;
             const filter = { _id: job._id, lease_token: token, status: "running" };
             const release = (restore = {}) => __awaiter(this, void 0, void 0, function* () {
-                yield jobs.updateOne(filter, {
-                    $set: Object.assign({ status: "pending", worker: null, started_at: null, lease_token: null, lease_until: null }, restore),
-                });
+                yield jobs.updateOne(filter, (0, QueuePolicy_1.queueOutcome)(job, Object.assign({ status: "pending", worker: null, started_at: null, lease_token: null, lease_until: null }, restore)));
             });
             if (stopping())
                 return release();
-            return ErrorHandler_1.ErrorHandler.withContext({ scope: "job", operationId: token, source: "queue.embedded", job: { id: String(job._id), number: job.number, jobclass: job.jobclass, worker: this.worker, attempt: QueueRetryPolicy_1.QueueRetryPolicy.attempts(job) + 1 } }, () => __awaiter(this, void 0, void 0, function* () {
+            yield ErrorHandler_1.ErrorHandler.withContext({ scope: "job", operationId: token, source: "queue.embedded", job: { id: String(job._id), number: job.number, jobclass: job.jobclass, worker: this.worker, attempt: QueueRetryPolicy_1.QueueRetryPolicy.attempts(job) + 1 } }, () => __awaiter(this, void 0, void 0, function* () {
                 var _b, _c, _d, _e;
                 const controller = new AbortController();
                 const abort = () => controller.abort();
@@ -206,16 +228,18 @@ class Queue {
                         : null;
                     if (job.notification_queue_job && job.notification)
                         yield NotificationService_1.NotificationService.setChangingStatus(job.notification, retryAt ? "pending" : "success");
-                    yield jobs.updateOne(filter, { $set: {
-                            status: retryAt ? "pending" : "finished",
-                            not_before: retryAt,
-                            ended_at: retryAt ? null : endedAt,
-                            worker: null,
-                            error: null,
-                            attempts_made: handoff ? previousAttempts : job.attempts_made,
-                            handoffs: job.handoffs,
-                            handoff_count: job.handoffs.length,
-                        } });
+                    const write = yield jobs.updateOne(filter, (0, QueuePolicy_1.queueOutcome)(job, {
+                        status: retryAt ? "pending" : "finished",
+                        not_before: retryAt,
+                        ended_at: retryAt ? null : endedAt,
+                        worker: null,
+                        error: null,
+                        attempts_made: handoff ? previousAttempts : job.attempts_made,
+                        handoffs: job.handoffs,
+                        handoff_count: job.handoffs.length,
+                    }, handler.queueEmpty === true));
+                    if (write === null || write === void 0 ? void 0 : write.matchedCount)
+                        QueueMonitor_1.QueueMonitor.settled(job, now, retryAt ? "pending" : "finished", false, handler.queueEmpty === true);
                 }
                 catch (error) {
                     const endedAt = new Date();
@@ -250,22 +274,26 @@ class Queue {
                         }
                     }
                     // Handler owns log redaction. Do not persist raw exception output or credentials here.
-                    yield jobs.updateOne(filter, { $set: {
-                            status: recovered ? "finished" : retryAt ? "pending" : "failed",
-                            not_before: retryAt,
-                            ended_at: retryAt ? null : endedAt,
-                            failed_attempts: failures,
-                            worker: null,
-                            retry_exhaustion_attempts: job.retry_exhaustion_attempts || 0,
-                            retry_exhaustion_error: finalizationFailed ? "Queue exhaustion finalization failed. See the domain status for details." : null,
-                            error: recovered ? null : retryAt ? "Queue job will be retried." : "Queue job failed or reached its retry limit. See the domain status for details.",
-                        } });
+                    const write = yield jobs.updateOne(filter, (0, QueuePolicy_1.queueOutcome)(job, {
+                        status: recovered ? "finished" : retryAt ? "pending" : "failed",
+                        not_before: retryAt,
+                        ended_at: retryAt ? null : endedAt,
+                        failed_attempts: failures,
+                        worker: null,
+                        retry_exhaustion_attempts: job.retry_exhaustion_attempts || 0,
+                        retry_exhaustion_error: finalizationFailed ? "Queue exhaustion finalization failed. See the domain status for details." : null,
+                        error: recovered ? null : retryAt ? "Queue job will be retried." : "Queue job failed or reached its retry limit. See the domain status for details.",
+                    }));
+                    if (write === null || write === void 0 ? void 0 : write.matchedCount)
+                        QueueMonitor_1.QueueMonitor.settled(job, now, recovered ? "finished" : retryAt ? "pending" : "failed", !!retryAt);
                 }
                 finally {
                     clearInterval(heartbeat);
                     signal === null || signal === void 0 ? void 0 : signal.removeEventListener("abort", abort);
                 }
             }));
+            if (!stopping())
+                slot === null || slot === void 0 ? void 0 : slot.refill();
         });
     }
 }

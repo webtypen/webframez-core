@@ -1,3 +1,4 @@
+import { QueueMonitor } from "../Queue/QueueMonitor";
 import fs from "fs";
 import path from "path";
 import { Config } from "../Config";
@@ -15,41 +16,37 @@ export class QueueStatusCommand extends ConsoleCommand {
             return;
         }
 
+        const includeJobs = !!this.getOption("jobs");
+        if (includeJobs) this.writeln(JSON.stringify(await QueueMonitor.depth()));
+        const dir = path.join(storageDir(), "queue");
+        const files = includeJobs && fs.existsSync(dir) ? fs.readdirSync(dir) : [];
+        const workers = [];
         let maxWorkerKeyLength = 0;
-        let workers: any[] = [];
-        for (let workerKey in config.workers) {
-            let status = "inactive";
-            let pid = null;
-            const statusPath = path.join(storageDir(), "queue", "worker_" + workerKey + ".json");
-            if (fs.existsSync(statusPath)) {
-                try {
-                    const file = JSON.parse(fs.readFileSync(statusPath, "utf8"));
-                    if (file && file.pid && parseInt(file.pid) > 0) {
-                        pid = parseInt(file.pid);
-                        const isRunning = (() => {
-                            try {
-                                process.kill(parseInt(file.pid), 0);
-                                return true;
-                            } catch (e) {
-                                return false;
-                            }
-                        })();
-                        status = isRunning ? "running" : "inactive";
+        for (const key of Object.keys(config.workers)) {
+            const instances = files.filter(name => name.startsWith("worker_" + key + "--") && name.endsWith(".json"))
+                .map(name => name.slice("worker_".length, -".json".length));
+            if (!instances.length || files.includes("worker_" + key + ".json")) instances.push(key);
+            for (const worker of instances) {
+                const statusPath = path.join(dir, "worker_" + worker + ".json");
+                let details: any;
+                if (fs.existsSync(statusPath)) {
+                    try {
+                        details = JSON.parse(fs.readFileSync(statusPath, "utf8"));
+                    } catch (error: any) {
+                        this.error("Error reading status for worker " + worker + ": " + error.message);
                     }
-                } catch (e: any) {
-                    this.error(`Error reading status for worker ${workerKey}: ${e.message}`);
                 }
+                const pid = parseInt(details?.pid);
+                let status = "inactive";
+                if (pid > 0) {
+                    try {
+                        process.kill(pid, 0);
+                        status = "running";
+                    } catch { /* No live process for this status file. */ }
+                }
+                maxWorkerKeyLength = Math.max(maxWorkerKeyLength, worker.length);
+                workers.push({ worker, status, pid, details });
             }
-
-            if (maxWorkerKeyLength < workerKey.length) {
-                maxWorkerKeyLength = workerKey.length;
-            }
-
-            workers.push({
-                worker: workerKey,
-                status: status,
-                pid: pid,
-            });
         }
 
         this.writeln("Queue Workers Status:");
@@ -66,14 +63,13 @@ export class QueueStatusCommand extends ConsoleCommand {
                         (worker.pid && worker.status === "running"
                             ? "[color=grey]PID: " +
                               (worker.pid ? worker.pid.toString() : "N/A").padEnd(8, " ") +
-                              "[/color]" +
-                              (worker.current_job
-                                  ? "[color=grey]Job: " +
-                                    (worker.current_job_number ? worker.current_job_number.toString().padEnd(8, " ") : "") +
-                                    "[/color]"
-                                  : "")
+                              "[/color]"
                             : "")
                 );
+                if (includeJobs && worker.details) {
+                    const { active_count, concurrency, queue_metrics } = worker.details;
+                    this.writeln(JSON.stringify({ active_count, concurrency, queue_metrics }));
+                }
             }
         } else {
             this.writeln("[color=red]No workers found.[/color]");

@@ -1,3 +1,4 @@
+import { type ScheduledAutomation } from "../Queue/QueueAutomationGate";
 import { ConsoleCommand } from "./ConsoleCommand";
 export declare class QueueWorkerCommand extends ConsoleCommand {
     static signature: string;
@@ -15,6 +16,7 @@ export declare class QueueWorkerCommand extends ConsoleCommand {
     private readonly drain;
     private readonly generation;
     private readonly activeJobs;
+    private readonly automationGate;
     private automationRun;
     private runtimeState;
     private wakeWaiters;
@@ -36,8 +38,8 @@ export declare class QueueWorkerCommand extends ConsoleCommand {
     canStart(): boolean;
     random(min: number, max: number): number;
     wait(ms: number): Promise<void>;
-    waitRun(): Promise<unknown>;
-    cancelRun(jobId: any): Promise<unknown>;
+    waitRun(delay?: number): Promise<boolean>;
+    cancelRun(jobId: any, job?: any): Promise<boolean>;
     updateWorkerStatus(values: {
         [key: string]: any;
     }): void;
@@ -46,7 +48,8 @@ export declare class QueueWorkerCommand extends ConsoleCommand {
     private getWorkerTimezone;
     private getAutomationExecutionPayload;
     private createAutomationEntry;
-    checkWorkerAutomation(since?: any, until?: any): any;
+    checkWorkerAutomation(since?: any, until?: any): ScheduledAutomation[] | null;
+    private dispatchAutomation;
     runAutomation(): Promise<void>;
     getNextJobNumber(connection: any): Promise<number>;
     checkStop(): boolean;

@@ -13,6 +13,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.QueueStatusCommand = void 0;
+const QueueMonitor_1 = require("../Queue/QueueMonitor");
 const fs_1 = __importDefault(require("fs"));
 const path_1 = __importDefault(require("path"));
 const Config_1 = require("../Config");
@@ -26,41 +27,41 @@ class QueueStatusCommand extends ConsoleCommand_1.ConsoleCommand {
                 this.error("No queue workers configured.");
                 return;
             }
+            const includeJobs = !!this.getOption("jobs");
+            if (includeJobs)
+                this.writeln(JSON.stringify(yield QueueMonitor_1.QueueMonitor.depth()));
+            const dir = path_1.default.join((0, FileFunctions_1.storageDir)(), "queue");
+            const files = includeJobs && fs_1.default.existsSync(dir) ? fs_1.default.readdirSync(dir) : [];
+            const workers = [];
             let maxWorkerKeyLength = 0;
-            let workers = [];
-            for (let workerKey in config.workers) {
-                let status = "inactive";
-                let pid = null;
-                const statusPath = path_1.default.join((0, FileFunctions_1.storageDir)(), "queue", "worker_" + workerKey + ".json");
-                if (fs_1.default.existsSync(statusPath)) {
-                    try {
-                        const file = JSON.parse(fs_1.default.readFileSync(statusPath, "utf8"));
-                        if (file && file.pid && parseInt(file.pid) > 0) {
-                            pid = parseInt(file.pid);
-                            const isRunning = (() => {
-                                try {
-                                    process.kill(parseInt(file.pid), 0);
-                                    return true;
-                                }
-                                catch (e) {
-                                    return false;
-                                }
-                            })();
-                            status = isRunning ? "running" : "inactive";
+            for (const key of Object.keys(config.workers)) {
+                const instances = files.filter(name => name.startsWith("worker_" + key + "--") && name.endsWith(".json"))
+                    .map(name => name.slice("worker_".length, -".json".length));
+                if (!instances.length || files.includes("worker_" + key + ".json"))
+                    instances.push(key);
+                for (const worker of instances) {
+                    const statusPath = path_1.default.join(dir, "worker_" + worker + ".json");
+                    let details;
+                    if (fs_1.default.existsSync(statusPath)) {
+                        try {
+                            details = JSON.parse(fs_1.default.readFileSync(statusPath, "utf8"));
+                        }
+                        catch (error) {
+                            this.error("Error reading status for worker " + worker + ": " + error.message);
                         }
                     }
-                    catch (e) {
-                        this.error(`Error reading status for worker ${workerKey}: ${e.message}`);
+                    const pid = parseInt(details === null || details === void 0 ? void 0 : details.pid);
+                    let status = "inactive";
+                    if (pid > 0) {
+                        try {
+                            process.kill(pid, 0);
+                            status = "running";
+                        }
+                        catch ( /* No live process for this status file. */_a) { /* No live process for this status file. */ }
                     }
+                    maxWorkerKeyLength = Math.max(maxWorkerKeyLength, worker.length);
+                    workers.push({ worker, status, pid, details });
                 }
-                if (maxWorkerKeyLength < workerKey.length) {
-                    maxWorkerKeyLength = workerKey.length;
-                }
-                workers.push({
-                    worker: workerKey,
-                    status: status,
-                    pid: pid,
-                });
             }
             this.writeln("Queue Workers Status:");
             if (workers && workers.length > 0) {
@@ -74,13 +75,12 @@ class QueueStatusCommand extends ConsoleCommand_1.ConsoleCommand {
                         (worker.pid && worker.status === "running"
                             ? "[color=grey]PID: " +
                                 (worker.pid ? worker.pid.toString() : "N/A").padEnd(8, " ") +
-                                "[/color]" +
-                                (worker.current_job
-                                    ? "[color=grey]Job: " +
-                                        (worker.current_job_number ? worker.current_job_number.toString().padEnd(8, " ") : "") +
-                                        "[/color]"
-                                    : "")
+                                "[/color]"
                             : ""));
+                    if (includeJobs && worker.details) {
+                        const { active_count, concurrency, queue_metrics } = worker.details;
+                        this.writeln(JSON.stringify({ active_count, concurrency, queue_metrics }));
+                    }
                 }
             }
             else {

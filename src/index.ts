@@ -74,6 +74,11 @@ export * from "./info";
 export type { InlineTextDefinition, InlineTextIcon } from "./Presentation/InlineText";
 
 export * from "./Queue/Queue";
+export * from "./Queue/QueueIndexes";
+export * from "./Queue/QueueMonitor";
+export { resolveQueueReview } from "./Queue/QueueManagedLease";
+export type { QueuePoolOptions } from "./Queue/QueueWorkerCapacity";
+export * from "./Queue/QueuePolicy";
 
 export * from "./routing";
 

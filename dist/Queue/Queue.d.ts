@@ -1,4 +1,5 @@
 /// <reference types="node" />
+import { type QueuePoolOptions } from "./QueueWorkerCapacity";
 /** Embedded worker for applications whose database must stay in one process (e.g. DuckDB).
  * Uses the same queue_jobs records and BaseQueueJob handlers as console workers. */
 export declare class Queue {
@@ -12,11 +13,8 @@ export declare class Queue {
     static start(jobclasses: string[], intervalMs?: number): void;
     static stop(): Promise<void>;
     /** Independent bounded worker pool. Draining stops claims and lets active jobs finish. */
-    static createWorker(jobclasses: string[], options?: {
-        concurrency?: number;
+    static createWorker(jobclasses: string[], options?: QueuePoolOptions & {
         intervalMs?: number;
-        maxLoadPerCpu?: number;
-        maxMemoryMB?: number;
     }): {
         stop: ({ drain: graceful }?: {
             drain?: boolean | undefined;

@@ -178,3 +178,263 @@ argument of `incrementProgress(job, 1, patch)`. The worker manages pending, runn
 terminal states. The built-in `queue.job` inbox type skips outbound channels, stores no job
 payload, and emits standard target-scoped invalidations. Use `baseData` for trusted scope fields.
 The Native Design Suite bell and list open the detail modal automatically.
+
+## Scheduling, capacity and history
+
+Console workers check for new work immediately after persisting a result. An empty
+poll waits 250 ms, then 500 ms, then at most one second by default. Configure
+`workers.<key>.minIdleMs` and `maxIdleMs` between 10 and 60000 ms. A claim resets
+the delay. Signals still wake idle workers. Embedded pools created with
+`Queue.createWorker` refill a used slot immediately and retain their configured
+idle interval. The legacy `Queue.start` timer keeps its explicit cadence.
+
+### Scheduled availability checks
+
+An automation can declare a synchronous or asynchronous `shouldDispatch` function.
+The scheduler prefers the callback on the automation entry, then the static
+method on the registered job class. Without either it dispatches as usual.
+Calls to `Queue.enqueue`, `BaseQueueJob.create`, retries and manual execution
+bypass this scheduler check.
+
+The probe receives `{ jobclass, identifier, scheduledAt, payload, signal, setNextDueAt? }`.
+Return false to skip both the job and its history. A thrown error is reported and
+falls back to the original durable job so a failed probe cannot silently lose work.
+Use only bounded, read-only availability checks. Each scheduler replica may run
+the check. The handler must still validate permissions, acquire its domain claim
+and recheck the work. Include recovery work and pending finalization in the probe.
+The callback never enters the stored job. Existing automations keep their behavior.
+The existing `catchUp: "latest"` on second intervals selects missed schedule times
+within one scheduler pass. The queue key below also combines separate dispatches.
+
+Use the exported `QueueAutomation` and `QueueExecution` types for checked schedules.
+For example, a cleanup job can return the earliest available batch time from
+one indexed read.
+
+```ts
+import { BaseQueueJob, type QueueAutomation, type QueueDispatchContext } from "@webtypen/webframez-core";
+
+class CleanupJob extends BaseQueueJob {
+    static async shouldDispatch(context: QueueDispatchContext) {
+        const due = await cleanup.firstPendingDate(context.signal);
+        if (!due) return false;
+        if (+due <= Date.now()) return true;
+        context.setNextDueAt?.(due);
+        return false;
+    }
+
+    async handle() {
+        await cleanup.processDueBatch();
+    }
+}
+
+const automation: QueueAutomation = {
+    jobclass: CleanupJob.name,
+    executions: [["every_x_secs", 10, { catchUp: "latest" }]],
+    probeTimeoutMs: 2000,
+    idleBackoff: { multiplier: 2, maxSeconds: 120 },
+};
+```
+
+The optional timeout covers the probe only. Use an integer from 1 to 2147483647
+milliseconds. A timeout aborts its signal, reports the error and falls back
+to dispatch. Shutdown interrupts the wait and prevents dispatch. Pass the
+signal to cooperative operations and bound database reads separately.
+Timed second-interval checks run before slower checks due in the same pass.
+
+Idle backoff is off by default. For seconds and minutes, each empty result
+multiplies the previous interval by a finite factor greater than one, up to
+`maxSeconds` (positive whole seconds). The example checks at 0, 20, 60, 140
+and 260 seconds when continuously empty. Pauses round down to whole intervals.
+The earliest `setNextDueAt(date)` hint shortens the pause to the first regular
+tick at or after that date. It cannot postpone a check or add a new tick.
+Calendar schedules keep every occurrence. Each worker tracks pauses separately
+per automation entry, class, identifier and interval. Work, errors and process
+restarts restore the normal cadence.
+
+New work can arrive during an idle pause. Use backoff only when the application
+can tolerate that delay. Leave it disabled for time-critical scans where another
+producer can move a deadline earlier.
+
+### Optional shared queue policies
+
+```ts
+export default {
+    monitoring: true,
+    retention: { finishedDays: 14, failedDays: 30, canceledDays: 7, emptyJobsDays: 1 },
+    jobs: {
+        Scan: {
+            concurrency: 1,
+            recovery: "retry",
+            maxRecoveries: 1,
+            retention: true,
+            deduplication: { mode: "latest", key: "shared-scan" },
+        },
+        RefreshIndex: {
+            deduplication: {
+                mode: "debounce",
+                key: (job: any) => JSON.stringify([job.payload.tenantId, job.payload.recordId]),
+                delaySeconds: 10,
+                maxWaitSeconds: 60,
+            },
+        },
+    },
+    workers: {
+        background: {
+            is_active: true,
+            concurrency: 2,
+            reservedSlots: { Scan: 1 },
+            leaseSeconds: 60,
+            jobclasses: ["Scan", "RefreshIndex"],
+            includeBackupJobs: false,
+            automation: [{
+                jobclass: "Scan",
+                identifier: "shared-scan",
+                executions: [["every_x_secs", 10, { catchUp: "latest" }]],
+                shouldDispatch: () => scanner.hasPendingWork(),
+            }],
+        },
+    },
+};
+```
+
+The optional per-class concurrency limit (1–32) spans every participating process
+that shares the database. The per-worker setting caps all handlers in that
+process. A full class leaves other eligible classes available. Internal parallel
+work in a handler remains the application's responsibility.
+
+`reservedSlots` dedicates some of those slots to a specific job class. The
+example leaves one shared slot and one slot exclusively for Scan. Shared slots
+can also handle Scan if the class limit permits. A reserved slot can stay idle
+while other work waits. Both managed workers and `Queue.createWorker` validate
+positive integer counts, routing and room for other classes. An unrestricted
+worker always needs at least one shared slot. A reservation cannot override
+resource limits, an occupied class slot or a key held for review. Existing
+workers default to one shared slot.
+
+Use grouping only for interchangeable work. Keys include the class, target
+worker, execution context, mode and configured business key. Include any tenant,
+resource and authorization boundary absent from the trusted execution context
+in the business key. Use a constant only for genuinely shared scans.
+
+- `unique` keeps the first job and ignores matching requests until it settles.
+- `latest` replaces a waiting payload and preserves the original ID, creation time
+  and queue position. While a job runs, at most one successor waits. Retries,
+  reschedules and handoffs keep ownership ahead of that successor.
+- `debounce` applies the same rules and resets the delay up to the configured
+  maximum measured from the first request. The maximum bounds delay added by
+  debouncing. Worker availability and outstanding retries can add more latency.
+
+Grouping covers scheduler entries, `BaseQueueJob.create` and `Queue.enqueue`.
+Explicit caller IDs retain their existing idempotency contract. Notification
+initialization and direct model or database writes bypass grouping. All claimed
+jobs are subject to configured class limits. Grouped dispatch returns the
+effective row, which can be a previously created job.
+
+### Indexes and upgrades
+
+1. Merge the exported `queueIndexes` entries (`collection`, `key`, `options`) into
+   the host's MongoDB index catalog. Reconcile equivalent existing indexes by
+   definition. Use the host's normal index installation command. Core performs
+   no automatic DDL. Keep the processing indexes even with retention enabled.
+   If the host already indexes pending jobs by priority and creation time,
+   automated jobs by key, and job numbers in descending order, merge only
+   `queuePolicyIndexes`. This subset adds the depth, TTL, manual review and
+   three reservation indexes without conflicting with existing names such as `job_number_desc`.
+   For catalogs that store options beside the key, use
+   `queuePolicyIndexes.map(({ key, options }) => ({ key, ...options }))`
+   inside the `queue_jobs` collection.
+2. Upgrade all consumers and producers before enabling coordination. Keep old
+   policies until older workers drain. All replicas must share the same policies.
+   Per-class limits require the sparse unique `queue_slot` index. Grouping uses
+   `queue_waiting` and, for latest and debounce, `queue_active`. Core verifies
+   required unique indexes once per client and rejects unsupported coordination
+   instead of relying on process-local checks. Plain jobs and dispatch probes
+   require no new coordination indexes. Workers restricted to unrelated
+   classes keep their single atomic claim even when other workers use class
+   limits or grouping. Drain grouped work before removing or
+   changing its policy.
+3. Enable retention only on selected technical job classes. `retention: true`
+   uses the defaults in the example, optionally overridden by `queue.retention`.
+   A per-class object overrides individual durations. Use positive whole days
+   up to 36500. A successful handler can set `this.queueEmpty = true` to select
+   the short empty-scan window. Only terminal writes stamp `queue_expires_at`.
+   MongoDB's partial TTL index expires those documents asynchronously. Existing
+   history remains unchanged. Keep jobs used for business history, audit or
+   long-lived idempotency outside retention.
+4. Embedded workers retain their existing lease recovery. A managed job without
+   a recovery policy follows the legacy path and can remain running after a hard
+   crash. Verify its owner and effects before manual reconciliation. Use
+   `queueOutcome(row, {status: "failed", ended_at: new Date()})` with the
+   expected ID, status and owner in the update filter to release reservations.
+
+### Opting into managed crash recovery
+
+Set `queue.jobs.<class>.recovery` on all producers and workers for that class.
+Only new managed claims get a lease. Existing rows without a lease stay untouched.
+A managed worker checks at most 50 expired claims for its worker key at startup
+and on every heartbeat interval. Each active owner renews its own token every
+third of `workers.<key>.leaseSeconds`, at most 15 seconds apart. The default
+lease is 60 seconds. Valid durations are whole seconds from 3 to 86400.
+Allow headroom for database latency, clock skew and event-loop pauses.
+
+- `"manual"` sends expired attempts to review. Use this for external effects
+  such as sending messages, billing or publishing.
+- `"retry"` allows recovery on the same row for durably idempotent handlers.
+  The default is one recovery per row. Set `maxRecoveries` from 1 to 100.
+  Admission is atomic. Before admission, the stale owner cannot start a reclaimed
+  job. After admission, automatic recovery requires a confirmed dead PID on the
+  same host. Use unique hostnames per PID namespace. An unknown or live owner,
+  a notification job, changed policy or exhausted budget requires review.
+  Existing retry and age limits still apply. The normal handler retry policy
+  is separate, so configure it to match the job's external effects.
+
+Owner tokens protect heartbeat, admission and outcome writes. Lease loss signals
+`QueueExecutionContext.drainSignal` so a handler can stop starting more work.
+Effects already sent to another system need their own idempotency key.
+A failed success acknowledgement is checked against the same token. A committed
+outcome survives. When the still-running row can be marked, it goes to review.
+If storage is unavailable, the outstanding lease governs crash recovery.
+
+An unresolved row has `status: "failed"` and `queue_review`. It keeps its
+grouping key, releases the class slot and has no expiry. A grouped successor
+waits until review is complete. Query `{"queue_review.requested_at": {$exists: true}}`
+using the sparse `queue_review` index. After verifying the owner has stopped
+and checking the external outcome, resolve the exact review once.
+
+```ts
+import { DBConnection, resolveQueueReview } from "@webtypen/webframez-core";
+
+const jobs = (await DBConnection.getDocumentStore()).collection("queue_jobs");
+const resolved = await resolveQueueReview(jobs, row._id, row.queue_review.token, "finished");
+```
+
+Use `"failed"` for a terminal failure or `"pending"` only after verifying that
+another attempt is safe. A stale token returns `false`. Reconcile external
+notifications separately. Drain all attempts and resolve open reviews before
+removing a policy or changing worker routing.
+
+### Monitoring and local verification
+
+`queue:status --jobs` reports pending, delayed (a subset of pending) and running
+counts by class from one on-demand query, plus local worker instances and their
+slot usage. `oldestReadyMs` excludes time before eligibility. `oldestRunningMs`,
+`occupiedSlots`, `classLimit`, `blockedByLimit` and `expiredLeases` show where
+work is waiting. With recovery enabled, `awaitingReview` includes unresolved
+rows even after a restart.
+
+Set `queue.monitoring: true` to include process-local attempt counts, duration,
+error fraction, retries, empty scans, negative checks, deferred checks, probe
+errors and timeouts, grouped dispatches, blocked claims and recovery counts.
+`probeAverageMs`, `probeMaxMs` and `probeP95Ms` cover actual checks.
+`waitP95Ms` measures eligible queue wait. A handler can report domain delay
+once on first admission via `QueueMonitor.schedulerDelay(jobclass, delayMs)`.
+The result appears as `schedulerDelayP95Ms`. Each percentile uses the latest
+256 valid samples. Counters start at process boot. Only local dispatches count
+in the producer's snapshot. `QueueMonitor.snapshot()` and `QueueMonitor.depth()`
+expose both views. Neither includes payloads, job IDs or business keys.
+The existing call-metrics protocol remains independent.
+
+Run `npm run build` then `npm test`. For the coordination integration test, make
+the MongoDB Node driver available in the test environment and set
+`WFZ_QUEUE_TEST_MONGO_URL` to a loopback URL of the form
+`mongodb://127.0.0.1:PORT/`. The test creates and removes a random database.

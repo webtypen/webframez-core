@@ -6,7 +6,7 @@ export type DueAutomationExecution = {
     identifier: string | null;
     dueAt: any;
 };
-export declare function getDueAutomationExecutions(executions: any[], since: any, until: any, timezone?: string, identifier?: string | null): DueAutomationExecution[];
-export declare function matchesAutomationExecutions(executions: any[] | undefined, date: Date | string | undefined, timezone?: string): boolean;
+export declare function getDueAutomationExecutions(executions: readonly any[], since: any, until: any, timezone?: string, identifier?: string | null): DueAutomationExecution[];
+export declare function matchesAutomationExecutions(executions: readonly any[] | undefined, date: Date | string | undefined, timezone?: string): boolean;
 /** Next wall-clock automation occurrence, preserving the scheduler's timezone/DST semantics. */
-export declare function nextAutomationExecution(executions: any[], after: Date | string, timezone?: string): Date | null;
+export declare function nextAutomationExecution(executions: readonly any[], after: Date | string, timezone?: string): Date | null;

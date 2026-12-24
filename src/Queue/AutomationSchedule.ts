@@ -17,7 +17,7 @@ function pushIfDue(out: DueAutomationExecution[], entry: DueAutomationExecution,
 }
 
 export function getDueAutomationExecutions(
-    executions: any[],
+    executions: readonly any[],
     since: any,
     until: any,
     timezone = "Europe/Berlin",
@@ -150,7 +150,7 @@ export function getDueAutomationExecutions(
     return out;
 }
 
-export function matchesAutomationExecutions(executions: any[] | undefined, date: Date | string | undefined, timezone = "Europe/Berlin") {
+export function matchesAutomationExecutions(executions: readonly any[] | undefined, date: Date | string | undefined, timezone = "Europe/Berlin") {
     if (!executions || executions.length < 1 || !date) {
         return false;
     }
@@ -164,7 +164,7 @@ export function matchesAutomationExecutions(executions: any[] | undefined, date:
 }
 
 /** Next wall-clock automation occurrence, preserving the scheduler's timezone/DST semantics. */
-export function nextAutomationExecution(executions: any[], after: Date | string, timezone = "Europe/Berlin"): Date | null {
+export function nextAutomationExecution(executions: readonly any[], after: Date | string, timezone = "Europe/Berlin"): Date | null {
     const since = moment(after).tz(timezone);
     if (!since.isValid() || !moment.tz.zone(timezone)) throw new Error("Invalid automation time or timezone");
     // Catch-up coalesces missed checks, not predictions of the next occurrence.

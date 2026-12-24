@@ -1,3 +1,9 @@
+import { QueueAutomationGate, type ScheduledAutomation, validateAutomationOptions } from "../Queue/QueueAutomationGate";
+import { claimJob, dispatchGrouped } from "../Queue/QueueDispatch";
+import { QueueMonitor } from "../Queue/QueueMonitor";
+import { QueueManagedLease, recoverManagedJobs } from "../Queue/QueueManagedLease";
+import { queueOptions, queueOutcome, requiresManagedRecovery, validateQueueOptions, type QueueAutomation } from "../Queue/QueuePolicy";
+import { verifyQueueIndexes } from "../Queue/QueueIndexes";
 import { bindQueueAttempt } from "../Hooks/QueueTiming";
 import { QueueJobNotification } from "../Queue/QueueJobNotification";
 import { QueueExecutionContext } from "../Queue/QueueExecutionContext";
@@ -42,6 +48,7 @@ export class QueueWorkerCommand extends ConsoleCommand {
     private readonly drain = new AbortController();
     private readonly generation = crypto.randomUUID();
     private readonly activeJobs = new Map<string, { id: string; number: number }>();
+    private readonly automationGate = new QueueAutomationGate();
     private automationRun: Promise<void> | null = null;
     private runtimeState: Record<string, any> = {};
     private wakeWaiters = new Set<() => void>();
@@ -349,42 +356,30 @@ export class QueueWorkerCommand extends ConsoleCommand {
         });
     }
 
-    async waitRun() {
-        return new Promise(async (resolve) => {
-            this.updateWorkerStatus({
-                status: "waiting",
-                status_at: new Date().toISOString(),
-                current_job: null,
-                current_job_number: null,
-            });
-
-            await this.wait(1000);
-            resolve(true);
+    async waitRun(delay = 1000) {
+        this.updateWorkerStatus({
+            status: "waiting",
+            status_at: new Date().toISOString(),
+            current_job: null,
+            current_job_number: null,
         });
+        await this.wait(delay);
+        return true;
     }
 
-    async cancelRun(jobId: any) {
-        return new Promise(async (resolve) => {
-            const connection = await DBConnection.getConnection();
-            await DBConnection.documentStore(connection)
-                .collection("queue_jobs")
-                .updateOne(
-                    {
-                        _id: jobId,
-                    },
-                    {
-                        $set: { status: "canceled" },
-                    }
-                );
-
-            await this.waitRun();
-            resolve(true);
-        });
+    async cancelRun(jobId: any, job?: any) {
+        const connection = await DBConnection.getConnection();
+        await DBConnection.documentStore(connection).collection("queue_jobs").updateOne(
+            { _id: jobId, ...(job?.queue_lease ? { "queue_lease.token": job.queue_lease.token } : {}) },
+            queueOutcome(job || {}, { status: "canceled", ended_at: new Date() })
+        );
+        return this.waitRun();
     }
 
     updateWorkerStatus(values: { [key: string]: any }) {
         const jobs = [...this.activeJobs.values()];
-        values = { ...values, active_jobs: jobs, active_count: jobs.length,
+        values = { ...values, ...(Config.get("queue.monitoring") === true ? { queue_metrics: QueueMonitor.snapshot() } : {}),
+            concurrency: this.workerConfig?.concurrency ?? 1, active_jobs: jobs, active_count: jobs.length,
             current_job: jobs[0]?.id ?? null, current_job_number: jobs[0]?.number ?? null };
         if (jobs.length && values.status === "waiting") values.status = "running";
         if (this.stopping && values.status !== "stopped") values = { ...values, status: "draining" };
@@ -432,7 +427,7 @@ export class QueueWorkerCommand extends ConsoleCommand {
         return this.workerConfig.timezone ? this.workerConfig.timezone : "Europe/Berlin";
     }
 
-    private getAutomationExecutionPayload(automation: any, options: any) {
+    private getAutomationExecutionPayload(automation: QueueAutomation, options: any) {
         return automation.payload || (options && options.payload)
             ? {
                   ...(automation.payload ? automation.payload : {}),
@@ -442,16 +437,18 @@ export class QueueWorkerCommand extends ConsoleCommand {
     }
 
     private createAutomationEntry(
-        automation: any,
-        type: any,
+        automation: QueueAutomation,
+        type: string,
         value: any,
         options: any,
         executionIdentifier: string | null,
         executionKey: string,
-        dueAt: any
-    ) {
+        dueAt: any,
+        automationIndex = 0
+    ): ScheduledAutomation {
         return {
             ...automation,
+            automationIndex,
             _execution: {
                 key: `${automation.jobclass}_${executionKey}${executionIdentifier ? "_" + executionIdentifier : ""}_${type === "every_x_secs" ? dueAt.valueOf() : dueAt.format("YYYY-MM-DD_HH:mm")}`,
                 type: type,
@@ -469,7 +466,8 @@ export class QueueWorkerCommand extends ConsoleCommand {
             return null;
         }
 
-        const out: any = [];
+        const out: ScheduledAutomation[] = [];
+        const seconds: ScheduledAutomation[] = [];
         const timezone = this.getWorkerTimezone();
         const now = until ? until.clone().tz(timezone) : moment().tz(timezone);
         const checkedSince = since ? since.clone().tz(timezone) : now.clone().startOf("minute").subtract(1, "millisecond");
@@ -493,7 +491,9 @@ export class QueueWorkerCommand extends ConsoleCommand {
                 timezone,
                 automation.identifier || null
             )) {
-                out.push(
+                // Run bounded sub-minute checks before longer scans due in the same pass.
+                const target = execution.type === "every_x_secs" && automation.probeTimeoutMs !== undefined ? seconds : out;
+                target.push(
                     this.createAutomationEntry(
                         automation,
                         execution.type,
@@ -501,12 +501,57 @@ export class QueueWorkerCommand extends ConsoleCommand {
                         execution.options,
                         execution.identifier,
                         execution.executionKey,
-                        execution.dueAt
+                        execution.dueAt,
+                        automationIndex
                     )
                 );
             }
         }
-        return out;
+        return seconds.length ? seconds.concat(out) : out;
+    }
+
+    private async dispatchAutomation(connection: any, automation: ScheduledAutomation) {
+        if (!await this.automationGate.allows(automation, this.jobTypes[automation.jobclass], this.drain.signal, this.workerKey)) return;
+        if (this.checkStop()) return;
+
+        const existingJob = await DBConnection.documentStore(connection).collection("queue_jobs").findOne({
+            is_automated: true,
+            automation_key: automation._execution.key,
+        });
+        if (existingJob) {
+            return;
+        }
+
+        // Create the automation job
+        const now = moment().tz(this.workerConfig.timezone ? this.workerConfig.timezone : "Europe/Berlin");
+        const newJob = {
+            _id: await DBConnection.objectId(crypto.createHash("sha256").update("queue-automation:" + automation._execution.key).digest("hex").slice(0, 24)),
+            jobclass: automation.jobclass,
+            number: await this.getNextJobNumber(connection),
+            is_automated: true,
+            automation_key: automation._execution.key,
+            automation_execution: automation._execution,
+            payload: automation._execution.payload || null,
+            status: "pending",
+            priority: automation.priority || 0,
+            data: automation.data || {},
+            created_at: now.toDate(),
+            started_at: null,
+            ended_at: null,
+            executions: [],
+            worker: this.workerKey,
+        };
+        if (this.checkStop()) return;
+        const jobs = DBConnection.documentStore(connection).collection("queue_jobs");
+        const rule = queueOptions(automation.jobclass).deduplication;
+        if (rule) return dispatchGrouped(jobs, newJob, rule);
+        try {
+            await jobs.insertOne(newJob);
+        } catch (error) {
+            // Concurrent replicas may schedule the same occurrence; the primary key arbitrates.
+            const existing = await DBConnection.documentStore(connection).collection("queue_jobs").findOne({ _id: newJob._id });
+            if (!existing) throw error;
+        }
     }
 
     async runAutomation() {
@@ -540,44 +585,18 @@ export class QueueWorkerCommand extends ConsoleCommand {
                         continue;
                     }
 
-                    const existingJob = await DBConnection.documentStore(connection).collection("queue_jobs").findOne({
-                        is_automated: true,
-                        automation_key: automation._execution.key,
-                    });
-                    if (existingJob) {
-                        continue;
-                    }
-
-                    // Create the automation job
-                    const now = moment().tz(this.workerConfig.timezone ? this.workerConfig.timezone : "Europe/Berlin");
-                    const newJob = {
-                        _id: await DBConnection.objectId(crypto.createHash("sha256").update("queue-automation:" + automation._execution.key).digest("hex").slice(0, 24)),
-                        jobclass: automation.jobclass,
-                        number: await this.getNextJobNumber(connection),
-                        is_automated: true,
-                        automation_key: automation._execution.key,
-                        automation_execution: automation._execution,
-                        payload: automation._execution.payload || null,
-                        status: "pending",
-                        priority: automation.priority || 0,
-                        data: automation.data || {},
-                        created_at: now.toDate(),
-                        started_at: null,
-                        ended_at: null,
-                        executions: [],
-                        worker: this.workerKey,
-                    };
-                    if (this.checkStop()) break;
                     try {
-                        await DBConnection.documentStore(connection).collection("queue_jobs").insertOne(newJob);
+                        await this.dispatchAutomation(connection, automation);
                     } catch (error) {
-                        // Concurrent replicas may schedule the same occurrence; the primary key arbitrates.
-                        const existing = await DBConnection.documentStore(connection).collection("queue_jobs").findOne({ _id: newJob._id });
-                        if (!existing) throw error;
+                        // A broken automation must not permanently stop this worker's scheduler.
+                        await ErrorHandler.report(error, { scope: "command", source: "queue.worker.dispatch",
+                            metadata: { worker: this.workerKey, jobclass: automation.jobclass } });
                     }
                 }
 
-                await this.wait(5000);
+                // Include probe time in the polling period instead of accumulating it on every tick.
+                const elapsed = Math.max(0, Date.now() - now.valueOf());
+                await this.wait(Math.max(0, 5000 - elapsed));
             }
         } catch (e) {
             await ErrorHandler.report(e, {
@@ -625,12 +644,31 @@ export class QueueWorkerCommand extends ConsoleCommand {
         const connection = await DBConnection.getConnection();
 
         this.updateWorkerStatus({ status: "waiting", current_job: null });
-        QueueWorkerCapacity.validate(this.workerConfig);
+        const classes = this.getWorkerJobclasses();
+        const plan = QueueWorkerCapacity.slots(this.workerConfig, classes);
+        for (const automation of this.getWorkerAutomation()) validateAutomationOptions(automation);
+        const coordinated = validateQueueOptions();
+        if (coordinated) await verifyQueueIndexes();
+        let sweep: Promise<void> | undefined;
+        let recoveryTimer: ReturnType<typeof setInterval> | undefined;
+        if (this.workerKey && requiresManagedRecovery(classes)) {
+            const jobs = DBConnection.documentStore(connection).collection("queue_jobs");
+            const worker = this.workerKey;
+            const recover = () => {
+                if (sweep || this.stopping) return;
+                sweep = recoverManagedJobs(jobs, worker)
+                    .catch(error => ErrorHandler.report(error, { scope: "command", source: "queue.worker.recovery", metadata: { worker } }))
+                    .then(() => undefined)
+                    .finally(() => { sweep = undefined; });
+            };
+            recover();
+            recoveryTimer = setInterval(recover, Math.min(15000, (this.workerConfig.leaseSeconds ?? 60) * 1000 / 3));
+        }
         this.automationRun = this.runAutomation();
         const monitor = setInterval(() => this.checkStop(), 1000);
         try {
-            const slots = Array.from({ length: this.workerConfig.concurrency ?? 1 }, () =>
-                QueueExecutionContext.withDrainSignal(this.drain.signal, () => this.runSlot(connection))
+            const slots = plan.map(reserved =>
+                QueueExecutionContext.withDrainSignal(this.drain.signal, () => this.runSlot(connection, coordinated, reserved))
                     .catch(error => { this.requestStop(); throw error; }));
             // Never exit while another slot is still persisting its outcome.
             const results = await Promise.allSettled(slots);
@@ -638,10 +676,16 @@ export class QueueWorkerCommand extends ConsoleCommand {
             if (failed) throw failed.reason;
         } finally {
             clearInterval(monitor);
+            if (recoveryTimer) clearInterval(recoveryTimer);
+            await sweep;
         }
     }
 
-    private async runSlot(connection: any) {
+    private async runSlot(connection: any, coordinated: boolean, reserved?: string) {
+        const leaseSeconds = this.workerConfig.leaseSeconds ?? 60;
+        const idleMax = this.workerConfig.maxIdleMs ?? 1000;
+        const idleMin = this.workerConfig.minIdleMs ?? Math.min(250, idleMax);
+        let idle = idleMin;
         while (true) {
             const now = moment().tz(this.workerConfig.timezone ? this.workerConfig.timezone : "Europe/Berlin");
 
@@ -659,43 +703,23 @@ export class QueueWorkerCommand extends ConsoleCommand {
                 moment()
                     .tz(this.workerConfig.timezone ? this.workerConfig.timezone : "Europe/Berlin")
                     .format("YYYYMMDDHHmmss") + StringFunctions.random(24);
-            const workerJobclasses = this.getWorkerJobclasses();
-            const jobUpdate = await DBConnection.documentStore(connection)
-                .collection("queue_jobs")
-                .findOneAndUpdate(
-                    {
-                        status: "pending",
-                        jobclass: workerJobclasses && workerJobclasses.length > 0 ? { $in: workerJobclasses } : { $ne: null },
-                        worker: { $in: [null, this.workerKey] },
-                        $or: [
-                            {
-                                not_before: null,
-                            },
-                            {
-                                not_before: { $lte: now.toDate() },
-                            },
-                        ],
-                    },
-                    {
-                        $set: {
-                            status: "running",
-                            started_at: now.toDate(),
-                            worker: this.workerKey,
-                        },
-                    },
-                    {
-                        sort: { priority: -1, created_at: 1 },
-                        returnDocument: "after",
-                    }
-                );
-
-            const job = jobUpdate;
+            const routed = this.getWorkerJobclasses();
+            if (reserved && routed && !routed.includes(reserved)) throw new Error("Reserved queue class no longer routed: " + reserved);
+            const workerJobclasses = reserved ? [reserved] : routed;
+            const jobs = DBConnection.documentStore(connection).collection("queue_jobs");
+            const job = await claimJob(jobs, {
+                status: "pending",
+                jobclass: workerJobclasses?.length ? { $in: workerJobclasses } : { $ne: null },
+                worker: { $in: [null, this.workerKey] },
+                $or: [{ not_before: null }, { not_before: { $lte: now.toDate() } }],
+            }, { status: "running", started_at: now.toDate(), worker: this.workerKey, embedded_queue: false }, coordinated, leaseSeconds);
 
             // A signal can arrive while the atomic claim is in flight. Return that claim before executing it.
             if (this.checkStop()) {
                 if (job?._id) await DBConnection.documentStore(connection).collection("queue_jobs").updateOne(
-                    { _id: job._id, status: "running", worker: this.workerKey },
-                    { $set: { status: "pending", started_at: null } }
+                    { _id: job._id, status: "running", worker: this.workerKey,
+                        ...(job.queue_lease ? { "queue_lease.token": job.queue_lease.token } : {}) },
+                    queueOutcome(job, { status: "pending", started_at: null })
                 );
                 break;
             }
@@ -704,13 +728,18 @@ export class QueueWorkerCommand extends ConsoleCommand {
                 this.currentJob = null;
 
                 if (job && job._id) {
-                    await this.cancelRun(job._id);
+                    await this.cancelRun(job._id, job);
                 } else {
-                    await this.waitRun();
+                    await this.waitRun(idle);
+                    idle = Math.min(idleMax, idle * 2);
                 }
                 continue;
             }
 
+            idle = idleMin;
+            const lease = job.queue_lease
+                ? new QueueManagedLease(jobs, job._id, job.queue_lease, leaseSeconds, this.drain.signal) : undefined;
+            const owned = () => lease?.filter() ?? { _id: job._id };
             this.activeJobs.set(String(job._id), { id: String(job._id), number: job.number });
             try {
                 this.log(
@@ -741,23 +770,23 @@ export class QueueWorkerCommand extends ConsoleCommand {
                     ...(job.executions && job.executions.length > 0 ? job.executions : []),
                 ];
 
-                await DBConnection.documentStore(connection)
-                    .collection("queue_jobs")
-                    .updateOne(
-                        { _id: job._id },
-                        {
-                            $set: {
-                                started_at: startedAt,
-                                ended_at: null,
-                                first_started_at: job.first_started_at,
-                                attempts_made: job.attempts_made,
-                                failed_attempts: job.failed_attempts,
-                                executions: job.executions,
-                                handoffs: job.handoffs,
-                            },
-                        }
-                    );
+                const startWrite = await jobs.updateOne(
+                    owned(),
+                    {
+                        $set: {
+                            ...(lease ? { "queue_lease.started": true } : {}),
+                            started_at: startedAt,
+                            ended_at: null,
+                            first_started_at: job.first_started_at,
+                            attempts_made: job.attempts_made,
+                            failed_attempts: job.failed_attempts,
+                            executions: job.executions,
+                            handoffs: job.handoffs,
+                        },
+                    }
+                );
 
+                if (lease && (!startWrite.matchedCount || lease.lost)) continue;
                 this.currentJob = {
                     _id: job._id.toString(),
                     execution_key: executionKey,
@@ -782,9 +811,12 @@ export class QueueWorkerCommand extends ConsoleCommand {
                     });
 
                     const settle = bindQueueAttempt(jobOperationId, job);
+                    let acknowledging = false;
+                    const timing = { jobclass: job.jobclass, created_at: job.created_at, not_before: job.not_before };
                     try {
                         jobInstance = jobType ? new jobType() : null;
                         retryPolicy = QueueRetryPolicy.resolve(job.jobclass, jobType, await jobInstance?.retryPolicy?.(job));
+                        if (lease?.lost) return;
                         if (job.retry_exhaustion_attempts) throw new QueueRetryLimitError("Retry exhaustion finalization pending.");
                         QueueRetryPolicy.assertCanRun(retryPolicy, job, previousAttempts, startedAt);
 
@@ -796,7 +828,11 @@ export class QueueWorkerCommand extends ConsoleCommand {
                             throw new Error(`QueueError: Invalid job-type ${job.jobclass}`);
                         }
 
-                        const result: any = await ErrorHandler.withContext({ scope: "job", operationId: jobOperationId, job: { id: String(job._id), number: job.number, jobclass: job.jobclass, worker: this.workerKey, instance: process.env.WEBFRAMEZ_QUEUE_INSTANCE, attempt: job.attempts_made } }, () => QueueExecutionContext.run(job.execution_context, () => jobInstance.handle(job)));
+                        if (lease?.lost) return;
+                        const result: any = await ErrorHandler.withContext({ scope: "job", operationId: jobOperationId, job: { id: String(job._id), number: job.number, jobclass: job.jobclass, worker: this.workerKey, instance: process.env.WEBFRAMEZ_QUEUE_INSTANCE, attempt: job.attempts_made } }, () =>
+                            QueueExecutionContext.withDrainSignal(lease?.signal ?? this.drain.signal, () =>
+                                QueueExecutionContext.run(job.execution_context, () => jobInstance.handle(job))));
+                        if (lease?.lost) return;
 
                         const endedAt = new Date();
                         job.status = "finished";
@@ -820,6 +856,7 @@ export class QueueWorkerCommand extends ConsoleCommand {
                             job.not_before = QueueRetryPolicy.rescheduleAt(retryPolicy, job, job.attempts_made, result.__execute_again, endedAt);
                         }
 
+                        acknowledging = true;
                         if (jobNotification) {
                             await NotificationService.setChangingStatus(
                                 jobNotification,
@@ -827,24 +864,24 @@ export class QueueWorkerCommand extends ConsoleCommand {
                             );
                         }
 
-                        const successWrite = await DBConnection.documentStore(connection)
-                            .collection("queue_jobs")
-                            .updateOne(
-                                { _id: job._id },
-                                {
-                                    $set: {
-                                        status: job.status,
-                                        ended_at: job.ended_at,
-                                        not_before: job.status === "pending" ? job.not_before : null,
-                                        executions: [...job.executions],
-                                        attempts_made: job.attempts_made,
-                                        handoffs: job.handoffs,
-                                        handoff_count: job.handoffs.length,
-                                    },
-                                }
-                            );
+                        if (lease?.lost) return;
+                        const successWrite = await jobs.updateOne(
+                            owned(),
+                            queueOutcome(job, {
+                                status: job.status,
+                                ended_at: job.ended_at,
+                                not_before: job.status === "pending" ? job.not_before : null,
+                                executions: [...job.executions],
+                                attempts_made: job.attempts_made,
+                                handoffs: job.handoffs,
+                                handoff_count: job.handoffs.length,
+                            }, jobInstance.queueEmpty === true)
+                        );
 
-                        settle?.(successWrite?.matchedCount === 0 ? undefined :
+                        if (successWrite?.matchedCount === 0) return;
+                        lease?.close();
+                        QueueMonitor.settled(timing, startedAt, job.status, false, jobInstance.queueEmpty === true);
+                        settle?.(
                             job.executions[0].status === "handed_off" ? "handoff" :
                             job.status === "pending" ? "rescheduled" : "finished");
                         this.jobsSucceeded++;
@@ -862,6 +899,13 @@ export class QueueWorkerCommand extends ConsoleCommand {
                         });
                         this.log(`Finished Job #${job.number} - ${job.jobclass} - ${(job.executions[0].duration_ms / 1000).toFixed(2)}s`);
                     } catch (e) {
+                        if (lease?.lost) return;
+                        if (lease && acknowledging) {
+                            await lease.uncertainOutcome(timing.jobclass);
+                            await ErrorHandler.report(e, { scope: "job", source: "queue.worker.acknowledgement",
+                                job: { id: String(job._id), jobclass: timing.jobclass, worker: this.workerKey } });
+                            return;
+                        }
                         await WebframezHooks.emit("queue.job.error", {
                             operationId: jobOperationId,
                             parentOperationId: this.workerOperationId,
@@ -884,6 +928,7 @@ export class QueueWorkerCommand extends ConsoleCommand {
                         const exhausted = retryPolicy && (e instanceof QueueRetryLimitError
                             || retryPolicy.retryOn !== "never" && (e as any)?.retryable !== false && (retryPolicy.retryOn === "all" || (e as any)?.retryable === true)
                                 && !retryAt);
+                        if (lease?.lost) return;
                         if (exhausted && jobInstance?.onRetryExhausted && (job.retry_exhaustion_attempts || 0) < retryPolicy!.maxFinalizationAttempts) {
                             job.retry_exhaustion_attempts = (job.retry_exhaustion_attempts || 0) + 1;
                             try {
@@ -916,6 +961,7 @@ export class QueueWorkerCommand extends ConsoleCommand {
                             },
                         });
 
+                        if (lease?.lost) return;
                         let notificationFailureStatusSaved = false;
                         if (jobNotification) {
                             try {
@@ -938,6 +984,7 @@ export class QueueWorkerCommand extends ConsoleCommand {
                             }
                         }
 
+                        if (lease?.lost) return;
                         if (!recovered && !retryAt && !notificationFailureStatusSaved && job.notification_queue_job && job._notification) {
                             try {
                                 const notificationFound = await NotificationService.setQueueJobFailureStatus(
@@ -978,23 +1025,23 @@ export class QueueWorkerCommand extends ConsoleCommand {
                             job.executions[0].log = jobInstance.getLog();
                         }
 
-                        const failureWrite = await DBConnection.documentStore(connection)
-                            .collection("queue_jobs")
-                            .updateOne(
-                                { _id: job._id },
-                                {
-                                    $set: {
-                                        status: job.status,
-                                        ended_at: job.ended_at,
-                                        not_before: job.not_before,
-                                        failed_attempts: job.failed_attempts,
-                                        retry_exhaustion_error: job.retry_exhaustion_error || null,
-                                        retry_exhaustion_attempts: job.retry_exhaustion_attempts || 0,
-                                        executions: [...job.executions],
-                                    },
-                                }
-                            );
-                        settle?.(failureWrite?.matchedCount === 0 ? undefined : recovered ? "recovered" : retryAt ? "retry" : "failed");
+                        if (lease?.lost) return;
+                        const failureWrite = await jobs.updateOne(
+                            owned(),
+                            queueOutcome(job, {
+                                status: job.status,
+                                ended_at: job.ended_at,
+                                not_before: job.not_before,
+                                failed_attempts: job.failed_attempts,
+                                retry_exhaustion_error: job.retry_exhaustion_error || null,
+                                retry_exhaustion_attempts: job.retry_exhaustion_attempts || 0,
+                                executions: [...job.executions],
+                            })
+                        );
+                        if (failureWrite?.matchedCount === 0) return;
+                        lease?.close();
+                        QueueMonitor.settled(timing, startedAt, job.status, !!retryAt);
+                        settle?.(recovered ? "recovered" : retryAt ? "retry" : "failed");
                         this.jobsFailed++;
                         this.log(recovered ? `Reconciled Job #${job.number} - ${job.jobclass} at retry exhaustion` : retryAt
                             ? `Retry Job #${job.number} - ${job.jobclass} at ${retryAt.toISOString()} (attempt ${job.attempts_made}/${retryPolicy!.maxAttempts}, error ${job.failed_attempts}/${retryPolicy!.maxErrorRetries + 1})`
@@ -1014,10 +1061,12 @@ export class QueueWorkerCommand extends ConsoleCommand {
                     last_job: job._id.toString(),
                 });
             } finally {
+                lease?.close();
                 this.activeJobs.delete(String(job._id));
                 this.updateWorkerStatus({ status: "waiting" });
             }
-            await this.waitRun();
+            // Refill immediately. Yield to signals and other slots even with a synchronous adapter.
+            await new Promise<void>(resolve => setImmediate(resolve));
         }
     }
 }

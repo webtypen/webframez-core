@@ -13,6 +13,10 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.BaseQueueJob = void 0;
+const QueueDispatch_1 = require("./QueueDispatch");
+const QueuePolicy_1 = require("./QueuePolicy");
+const QueueExecutionContext_1 = require("./QueueExecutionContext");
+const DBConnection_1 = require("../Database/DBConnection");
 const NotificationService_1 = require("../Notifications/NotificationService");
 const QueueJobNotification_1 = require("./QueueJobNotification");
 const moment_1 = __importDefault(require("moment"));
@@ -47,6 +51,12 @@ class BaseQueueJob {
                 for (let key in props) {
                     job[key] = props[key];
                 }
+            }
+            const rule = (0, QueuePolicy_1.queueOptions)(this.name).deduplication;
+            if (rule && job.status === "pending" && !job._id && !job.notification_queue_job) {
+                const jobs = (yield DBConnection_1.DBConnection.getDocumentStore()).collection("queue_jobs");
+                const row = yield (0, QueueDispatch_1.dispatchGrouped)(jobs, Object.assign(Object.assign({}, props), { jobclass: this.name, number: job.number, status: job.status, created_at: job.created_at, _id: yield DBConnection_1.DBConnection.objectId(), execution_context: QueueExecutionContext_1.QueueExecutionContext.capture() }), rule);
+                return DBConnection_1.DBConnection.mapDataToModel(QueueJob_1.QueueJob, row);
             }
             yield job.save();
             return job;
