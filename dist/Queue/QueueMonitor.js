@@ -21,6 +21,7 @@ var __rest = (this && this.__rest) || function (s, e) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.QueueMonitor = void 0;
+const QueuePressure_1 = require("../Hooks/QueuePressure");
 const QueuePolicy_1 = require("./QueuePolicy");
 const Config_1 = require("../Config");
 const DBConnection_1 = require("../Database/DBConnection");
@@ -48,10 +49,13 @@ class QueueMonitor {
         return this.rows.get(name);
     }
     static count(name, key) {
+        if (key !== "failed" && key !== "retried")
+            (0, QueuePressure_1.pressure)(key);
         if (Config_1.Config.get("queue.monitoring") === true)
             this.row(name)[key]++;
     }
     static probed(name, durationMs) {
+        (0, QueuePressure_1.pressure)("probe", durationMs);
         if (Config_1.Config.get("queue.monitoring") !== true)
             return;
         const row = this.row(name);
@@ -69,6 +73,8 @@ class QueueMonitor {
         sample(row.delays, Math.max(0, delayMs));
     }
     static settled(job, start, status, retry = false, empty = false) {
+        if (empty)
+            (0, QueuePressure_1.pressure)("empty");
         if (Config_1.Config.get("queue.monitoring") !== true)
             return;
         const row = this.row(job.jobclass);

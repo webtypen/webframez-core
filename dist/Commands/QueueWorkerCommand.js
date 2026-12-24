@@ -24,6 +24,7 @@ const QueueJobNotification_1 = require("../Queue/QueueJobNotification");
 const QueueExecutionContext_1 = require("../Queue/QueueExecutionContext");
 const fs_1 = __importDefault(require("fs"));
 const QueueHandoff_1 = require("../Queue/QueueHandoff");
+const QueuePressure_1 = require("../Hooks/QueuePressure");
 const QueueWorkerCapacity_1 = require("../Queue/QueueWorkerCapacity");
 const crypto_1 = __importDefault(require("crypto"));
 const path_1 = __importDefault(require("path"));
@@ -599,6 +600,7 @@ class QueueWorkerCommand extends ConsoleCommand_1.ConsoleCommand {
             }
             this.automationRun = this.runAutomation();
             const monitor = setInterval(() => this.checkStop(), 1000);
+            const stopPool = (0, QueuePressure_1.monitorPool)(plan.length, plan.filter(Boolean).length, () => this.activeJobs.size, () => DBConnection_1.DBConnection.documentStore(connection).collection("queue_jobs"));
             try {
                 const slots = plan.map(reserved => QueueExecutionContext_1.QueueExecutionContext.withDrainSignal(this.drain.signal, () => this.runSlot(connection, coordinated, reserved))
                     .catch(error => { this.requestStop(); throw error; }));
@@ -609,6 +611,7 @@ class QueueWorkerCommand extends ConsoleCommand_1.ConsoleCommand {
                     throw failed.reason;
             }
             finally {
+                stopPool === null || stopPool === void 0 ? void 0 : stopPool();
                 clearInterval(monitor);
                 if (recoveryTimer)
                     clearInterval(recoveryTimer);
@@ -630,6 +633,7 @@ class QueueWorkerCommand extends ConsoleCommand_1.ConsoleCommand {
                     break;
                 }
                 if (!QueueWorkerCapacity_1.QueueWorkerCapacity.available(this.workerConfig)) {
+                    (0, QueuePressure_1.pressure)("blocked");
                     yield this.wait(1000);
                     continue;
                 }

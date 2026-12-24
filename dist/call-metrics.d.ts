@@ -6,6 +6,8 @@ export interface CallMetricsOptions {
     enabled?: boolean;
     environmentLoad?: LoadOptions;
     queueDetails?: boolean;
+    queuePressure?: boolean;
+    queueDepth?: boolean;
     queueOnly?: boolean;
     existingCallMetricsEnabled?: boolean;
     endpoint: string;
@@ -14,6 +16,7 @@ export interface CallMetricsOptions {
     revision: number;
 }
 export declare const queueDetailsVersion = 1;
+export declare const queuePressureVersion = 1;
 export declare function startCallMetrics(options: CallMetricsOptions): {
     flush: () => Promise<void>;
     connectSocket: ((identity: string) => (kind: SocketSample, value?: number, bytes?: number) => void) | undefined;

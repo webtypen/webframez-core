@@ -1,3 +1,4 @@
+import { pressure } from "../Hooks/QueuePressure";
 import { queueOptions, requiresManagedRecovery } from "./QueuePolicy";
 import { Config } from "../Config";
 import { DBConnection } from "../Database/DBConnection";
@@ -32,10 +33,12 @@ export class QueueMonitor {
     }
 
     static count(name: string, key: Counter) {
+        if (key !== "failed" && key !== "retried") pressure(key);
         if (Config.get("queue.monitoring") === true) this.row(name)[key]++;
     }
 
     static probed(name: string, durationMs: number) {
+        pressure("probe", durationMs);
         if (Config.get("queue.monitoring") !== true) return;
         const row = this.row(name);
         row.probes++;
@@ -53,6 +56,7 @@ export class QueueMonitor {
     }
 
     static settled(job: any, start: Date, status: string, retry = false, empty = false) {
+        if (empty) pressure("empty");
         if (Config.get("queue.monitoring") !== true) return;
         const row = this.row(job.jobclass);
         const ms = Math.max(0, Date.now() - +start);

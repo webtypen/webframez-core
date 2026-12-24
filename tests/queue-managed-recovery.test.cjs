@@ -353,3 +353,35 @@ test("hard exits after a persisted effect recover the scan without replaying mai
         assert.equal(scan.queue_recoveries, 1);
         assert.equal((await jobs.findOne({ _id: "CrashMail" })).queue_review.reason, "lease_expired");
     });
+
+test("pressure is opt-in and never scans without queue_depth or reads job contents", { skip: !url }, async t => {
+    const { observePressure, monitorPool } = require("../dist/Hooks/QueuePressure");
+    const jobs = await setup(t, {});
+    assert.equal(monitorPool(4, 1, () => 1, () => assert.fail()), undefined);
+    const events = [];
+    observePressure((...args) => events.push(args), true);
+    t.after(() => observePressure());
+    await jobs.insertMany(Array.from({ length: 300 }, (_, i) => ({
+        status: "pending", jobclass: "Hidden", not_before: new Date(i < 100 ? 0 : Date.now() + 60000),
+    })));
+    const stop = monitorPool(4, 1, () => 2, () => jobs);
+    t.after(stop);
+    await until(() => events.length === 2);
+    assert.deepEqual(events, [["slots", 4, 1, 2], ["depth", 257, 157]]);
+    stop();
+    await jobs.dropIndex("queue_depth");
+    let attempted = false;
+    const second = monitorPool(4, 1, () => 0, () => ({
+        aggregate(pipeline, options) {
+            assert.equal(options.hint, "queue_depth");
+            return { async toArray() {
+                try { return await jobs.aggregate(pipeline, options).toArray(); }
+                finally { attempted = true; }
+            }};
+        },
+    }));
+    t.after(second);
+    await until(() => attempted);
+    assert.equal(events.length, 3);
+    assert.deepEqual(events[2], ["slots", 4, 1, 0]);
+});

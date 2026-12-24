@@ -9,11 +9,12 @@ var __awaiter = (this && this.__awaiter) || function (thisArg, _arguments, P, ge
     });
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.startCallMetrics = exports.queueDetailsVersion = exports.upperMs = exports.timeRegisteredApiCall = exports.refineApiCall = exports.setRequestEnvironment = void 0;
+exports.startCallMetrics = exports.queuePressureVersion = exports.queueDetailsVersion = exports.upperMs = exports.timeRegisteredApiCall = exports.refineApiCall = exports.setRequestEnvironment = void 0;
 const node_crypto_1 = require("node:crypto");
 const node_https_1 = require("node:https");
 const node_http_1 = require("node:http");
 const node_perf_hooks_1 = require("node:perf_hooks");
+const QueuePressure_1 = require("./Hooks/QueuePressure");
 const QueueTiming_1 = require("./Hooks/QueueTiming");
 const ApiTiming_1 = require("./Hooks/ApiTiming");
 const EnvironmentLoad_1 = require("./Hooks/EnvironmentLoad");
@@ -25,10 +26,13 @@ var ApiTiming_2 = require("./Hooks/ApiTiming");
 Object.defineProperty(exports, "refineApiCall", { enumerable: true, get: function () { return ApiTiming_2.refineApiCall; } });
 Object.defineProperty(exports, "timeRegisteredApiCall", { enumerable: true, get: function () { return ApiTiming_2.timeApiCall; } });
 exports.upperMs = Object.freeze([1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000, Infinity]);
+const pressureCounters = { skipped: 0, backedOff: 1, coalesced: 2, probeErrors: 3, limited: 4, empty: 5,
+    recovered: 6, reviewRequired: 7, probeTimeouts: 8, blocked: 9 };
 const period = 30000;
 const layers = ["http.request", "route.handler", "queue.job", "api.function"];
 let active = false;
 exports.queueDetailsVersion = 1;
+exports.queuePressureVersion = 1;
 function post(url, token, body) {
     return new Promise((resolve) => {
         const send = url.protocol === "https:" ? node_https_1.request : node_http_1.request;
@@ -42,7 +46,7 @@ function post(url, token, body) {
                 "content-length": Buffer.byteLength(body),
             },
         }, (res) => {
-            resolve(res.statusCode === 200 && res.headers["x-wfz-calls"] === "1" ? { load: String(res.headers["x-wfz-load"] || "base"), queue: res.headers["x-wfz-queue"] === "1" } : false);
+            resolve(res.statusCode === 200 && res.headers["x-wfz-calls"] === "1" ? { load: String(res.headers["x-wfz-load"] || "base"), pressure: res.headers["x-wfz-pressure"] === "1", queue: res.headers["x-wfz-queue"] === "1" } : false);
             res.destroy();
         });
         const timeout = setTimeout(() => req.destroy(new Error("timeout")), 2000);
@@ -76,6 +80,7 @@ function startCallMetrics(options) {
     const queue = options.queueDetails === true;
     if (queue && (catalog.includes("queue.job:other") || catalog.filter(k => k.startsWith("queue.job:")).length > 16))
         throw Error("Invalid queue catalog");
+    const pressureEnabled = queue && options.queuePressure === true;
     const queueOnly = options.queueOnly === true;
     if (queueOnly && (!queue || options.environmentLoad || catalog.some(k => !k.startsWith("queue.job:"))))
         throw Error("Invalid queue-only configuration");
@@ -94,7 +99,10 @@ function startCallMetrics(options) {
     });
     const starts = new Map();
     const count = (n) => Math.min(2147483647, n);
-    const windowAt = (slot, previous) => ({ jobs: queue ? new Map() : undefined, load: mask ? new EnvironmentLoad_1.EnvironmentLoad(previous) : undefined, slot, rows: [], overflow: 0, samples: 0 });
+    const windowAt = (slot, previous) => ({
+        pressure: pressureEnabled ? Array(33).fill(0) : undefined,
+        jobs: queue ? new Map() : undefined, load: mask ? new EnvironmentLoad_1.EnvironmentLoad(previous) : undefined, slot, rows: [], overflow: 0, samples: 0
+    });
     let current = windowAt(Math.floor(Date.now() / period));
     let pending;
     let drops = 0, gaps = 0;
@@ -114,6 +122,8 @@ function startCallMetrics(options) {
             drops = count(drops + current.samples);
         }
         pending = skipped ? windowAt(slot - 1, current.load) : current;
+        if (skipped)
+            pending.pressure = undefined;
         current = windowAt(slot, current.load);
     }
     const record = (layer, key, ms, error, wait = 0, ops = 0, completed = Date.now()) => {
@@ -255,7 +265,33 @@ function startCallMetrics(options) {
                 }
             };
         });
-    let negotiated = false, queueNegotiated = false;
+    if (pressureEnabled)
+        (0, QueuePressure_1.observePressure)((event, value = 0, extra = 0, more = 0) => {
+            const slot = Math.floor(Date.now() / period);
+            advance(slot);
+            const row = current.pressure;
+            if (!row || slot < current.slot)
+                return;
+            if (event === "slots") {
+                row.splice(26, 3, value, extra, more);
+            }
+            else if (event === "depth") {
+                row.splice(29, 4, 1, value - extra, extra, Number(value === 257));
+            }
+            else if (event === "probe") {
+                const us = Math.round(value * 1000);
+                row[10]++;
+                row[11] += us;
+                let i = 0;
+                while (us > exports.upperMs[i] * 1000)
+                    i++;
+                row[12 + i]++;
+            }
+            else {
+                row[pressureCounters[event]]++;
+            }
+        }, options.queueDepth === true);
+    let negotiated = false, queueNegotiated = false, pressureNegotiated = false;
     function sendPending() {
         return __awaiter(this, void 0, void 0, function* () {
             for (const [key, start] of starts)
@@ -267,7 +303,7 @@ function startCallMetrics(options) {
             advance(now);
             if (!pending || now <= pending.slot)
                 return;
-            const { slot, rows, overflow, samples, jobs, load: detail } = pending;
+            const { slot, rows, overflow, samples, jobs, pressure, load: detail } = pending;
             pending = undefined;
             const batch = { v: 1, catalog: catalogHash, revision, slot, drops, gaps, overflow, rows: rows.filter(Boolean) };
             drops = gaps = 0;
@@ -284,6 +320,14 @@ function startCallMetrics(options) {
                     }
                 }
             }
+            if (pressure && pressureNegotiated && pressure.every(n => Number.isSafeInteger(n) && n >= 0 && n < Math.pow(2, 44))) {
+                const extended = Object.assign(Object.assign({}, payload), { pressure });
+                const wire = JSON.stringify(extended);
+                if (wire.length <= 16384) {
+                    payload = extended;
+                    body = wire;
+                }
+            }
             if (detail && negotiated) {
                 const load = Object.assign({ keyId }, detail.encode(key, mask));
                 const valid = (row) => row.every(n => Number.isSafeInteger(n) && n >= 0 && n < Math.pow(2, 44));
@@ -296,6 +340,7 @@ function startCallMetrics(options) {
             const ack = body.length <= 16384 && ((yield post(url, token, body)) || (!closed && (yield post(url, token, body))));
             negotiated = !!mask && !!ack && ack.load === "1-" + keyId;
             queueNegotiated = queue && !!ack && ack.queue;
+            pressureNegotiated = queueNegotiated && !!ack && ack.pressure;
             if (ack)
                 return;
             gaps = count(gaps + batch.gaps + 1);
@@ -346,6 +391,8 @@ function startCallMetrics(options) {
             }
             if (queue)
                 (0, QueueTiming_1.observeQueueAttempts)();
+            if (pressureEnabled)
+                (0, QueuePressure_1.observePressure)();
             starts.clear();
             current.rows.length = 0;
             pending = undefined;

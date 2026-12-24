@@ -9,6 +9,7 @@ import { QueueJobNotification } from "../Queue/QueueJobNotification";
 import { QueueExecutionContext } from "../Queue/QueueExecutionContext";
 import fs from "fs";
 import { QueueHandoff } from "../Queue/QueueHandoff";
+import { monitorPool, pressure } from "../Hooks/QueuePressure";
 import { QueueWorkerCapacity } from "../Queue/QueueWorkerCapacity";
 import crypto from "crypto";
 import path from "path";
@@ -666,6 +667,8 @@ export class QueueWorkerCommand extends ConsoleCommand {
         }
         this.automationRun = this.runAutomation();
         const monitor = setInterval(() => this.checkStop(), 1000);
+        const stopPool = monitorPool(plan.length, plan.filter(Boolean).length, () => this.activeJobs.size,
+            () => DBConnection.documentStore(connection).collection("queue_jobs"));
         try {
             const slots = plan.map(reserved =>
                 QueueExecutionContext.withDrainSignal(this.drain.signal, () => this.runSlot(connection, coordinated, reserved))
@@ -675,6 +678,7 @@ export class QueueWorkerCommand extends ConsoleCommand {
             const failed = results.find(result => result.status === "rejected") as PromiseRejectedResult | undefined;
             if (failed) throw failed.reason;
         } finally {
+            stopPool?.();
             clearInterval(monitor);
             if (recoveryTimer) clearInterval(recoveryTimer);
             await sweep;
@@ -695,6 +699,7 @@ export class QueueWorkerCommand extends ConsoleCommand {
             }
 
             if (!QueueWorkerCapacity.available(this.workerConfig)) {
+                pressure("blocked");
                 await this.wait(1000);
                 continue;
             }

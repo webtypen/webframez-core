@@ -24,7 +24,7 @@ const { startCallMetrics } = require("../call-metrics");
         for await (const chunk of req) wire += chunk;
         const batch = JSON.parse(wire);
         if (batch.jobs) sent += batch.jobs.reduce((s, r) => s + r[1], 0);
-        res.writeHead(200, { "x-wfz-calls": "1", "x-wfz-queue": "1" }).end();
+        res.writeHead(200, { "x-wfz-calls": "1", "x-wfz-queue": "1", "x-wfz-pressure": "1" }).end();
     });
     server.listen(0, "127.0.0.1");
     await once(server, "listening");
@@ -34,6 +34,7 @@ const { startCallMetrics } = require("../call-metrics");
         enabled: mode !== "off",
         queueOnly: mode !== "base",
         queueDetails: mode !== "base",
+        queuePressure: mode !== "base",
         token: randomBytes(32).toString("hex"),
         endpoint,
         revision: 1,
@@ -53,9 +54,15 @@ const { startCallMetrics } = require("../call-metrics");
     worker.checkStop = () => worker.stopping;
     let begin, cpu, at;
     const samples = [];
-    worker.waitRun = async () => {
+    // Current workers refill immediately. waitRun is only used for idle slots.
+    let boundary = Promise.resolve();
+    worker.updateWorkerStatus = state => {
+        if (state.last_job !== "fixture") return;
+        boundary = completed();
+    };
+    async function completed() {
         if (count > warm) samples.push(performance.now() - at);
-        if (count % 100 === 0) await new Promise(setImmediate);
+        if (count === warm + n) worker.requestStop();
         if (count % interval === 0) {
             offset += 30000;
             if (count === warm || count === warm + n) await metrics?.flush();
@@ -66,10 +73,10 @@ const { startCallMetrics } = require("../call-metrics");
             cpu = process.cpuUsage();
             sent = 0;
         }
-        if (count === warm + n) worker.requestStop();
-    };
+    }
     const collection = {
         findOneAndUpdate: async (_, update) => {
+            await boundary;
             count++;
             at = performance.now();
             return {
@@ -89,6 +96,7 @@ const { startCallMetrics } = require("../call-metrics");
     DBConnection.getConnection = async () => ({});
     DBConnection.documentStore = () => ({ collection: () => collection });
     await worker.run();
+    await boundary;
     const elapsed = performance.now() - begin,
         usage = process.cpuUsage(cpu);
     assert.equal(writes, 2 * (warm + n));

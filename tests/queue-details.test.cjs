@@ -82,3 +82,47 @@ test("queue details remain bounded, negotiate independently, replay immutable by
     assert.ok(!sent.join("").includes("Fixture"));
     assert.ok(!sent.join("").includes("private-id-"));
 });
+
+test("pressure negotiation, probe distribution and ambiguous concurrent settlement", async t => {
+    const { QueueMonitor } = require("../dist");
+    const { pressure } = require("../dist/Hooks/QueuePressure");
+    const sent = [];
+    let clock = 3000000;
+    t.mock.method(Date, "now", () => clock);
+    const receiver = createServer(async (req, res) => {
+        let wire = "";
+        for await (const part of req) wire += part;
+        sent.push(JSON.parse(wire));
+        res.writeHead(200, { "x-wfz-calls": "1", "x-wfz-queue": "1", "x-wfz-pressure": sent.length > 1 ? "1" : "0" }).end();
+    });
+    await new Promise(resolve => receiver.listen(0, "127.0.0.1", resolve));
+    const metrics = startCallMetrics({ enabled: true, queueDetails: true, queueOnly: true, queuePressure: true,
+        endpoint: "http://127.0.0.1:" + receiver.address().port, revision: 1, catalog: [], token: randomBytes(32).toString("hex") });
+    t.after(() => { metrics.stop(); receiver.close(); });
+    async function flush() {
+        clock += 30000;
+        await metrics.flush();
+        return sent.at(-1);
+    }
+    await flush();
+    assert.equal((await flush()).pressure, undefined);
+    for (const key of ["skipped", "backedOff", "coalesced", "probeErrors", "limited", "recovered", "reviewRequired", "probeTimeouts"])
+        QueueMonitor.count("Private", key);
+    QueueMonitor.probed("Private", 1.25);
+    QueueMonitor.settled({ jobclass: "Private" }, new Date(clock), "finished", false, true);
+    pressure("blocked");
+    const ops = await Promise.all(["a", "b"].map(async operationId => {
+        await WebframezHooks.emit("queue.job.start", { operationId });
+        const settle = bindQueueAttempt(operationId, {});
+        await WebframezHooks.emit("queue.job.end", { operationId });
+        return settle;
+    }));
+    ops[1]("rescheduled");
+    ops[0]();
+    ops[0]("finished");
+    const batch = await flush();
+    assert.equal(batch.jobs, undefined);
+    assert.deepEqual(batch.pressure.slice(0, 14), [...Array(11).fill(1), 1250, 0, 1]);
+    assert.deepEqual((await flush()).jobs, []);
+    assert.doesNotMatch(JSON.stringify(sent), /Private/);
+});

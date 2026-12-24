@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { request } from "node:https";
 import { request as localRequest } from "node:http";
 import { performance } from "node:perf_hooks";
+import { observePressure } from "./Hooks/QueuePressure";
 import { observeQueueAttempts } from "./Hooks/QueueTiming";
 import { observeApiCalls } from "./Hooks/ApiTiming";
 import { EnvironmentLoad, validScope, type LoadOptions, type SocketSample } from "./Hooks/EnvironmentLoad";
@@ -17,6 +18,8 @@ export interface CallMetricsOptions {
     enabled?: boolean;
     environmentLoad?: LoadOptions;
     queueDetails?: boolean;
+    queuePressure?: boolean;
+    queueDepth?: boolean;
     queueOnly?: boolean;
     existingCallMetricsEnabled?: boolean;
     endpoint: string;
@@ -25,14 +28,17 @@ export interface CallMetricsOptions {
     revision: number;
 }
 
+const pressureCounters = { skipped: 0, backedOff: 1, coalesced: 2, probeErrors: 3, limited: 4, empty: 5,
+    recovered: 6, reviewRequired: 7, probeTimeouts: 8, blocked: 9 };
 const period = 30000;
 const layers = ["http.request", "route.handler", "queue.job", "api.function"] as const;
 let active = false;
 
 export const queueDetailsVersion = 1;
+export const queuePressureVersion = 1;
 
 function post(url: URL, token: string, body: string) {
-    return new Promise<{ load: string; queue: boolean } | false>((resolve) => {
+    return new Promise<{ load: string; pressure: boolean; queue: boolean } | false>((resolve) => {
         const send = url.protocol === "https:" ? request : localRequest;
         const req = send(
             url,
@@ -47,7 +53,7 @@ function post(url: URL, token: string, body: string) {
                 },
             },
             (res) => {
-                resolve(res.statusCode === 200 && res.headers["x-wfz-calls"] === "1" ? { load: String(res.headers["x-wfz-load"] || "base"), queue: res.headers["x-wfz-queue"] === "1" } : false);
+                resolve(res.statusCode === 200 && res.headers["x-wfz-calls"] === "1" ? { load: String(res.headers["x-wfz-load"] || "base"), pressure: res.headers["x-wfz-pressure"] === "1", queue: res.headers["x-wfz-queue"] === "1" } : false);
                 res.destroy();
             },
         );
@@ -83,6 +89,7 @@ export function startCallMetrics(options: CallMetricsOptions) {
     const queue = options.queueDetails === true;
     if (queue && (catalog.includes("queue.job:other") || catalog.filter(k => k.startsWith("queue.job:")).length > 16))
         throw Error("Invalid queue catalog");
+    const pressureEnabled = queue && options.queuePressure === true;
     const queueOnly = options.queueOnly === true;
     if (queueOnly && (!queue || options.environmentLoad || catalog.some(k => !k.startsWith("queue.job:"))))
         throw Error("Invalid queue-only configuration");
@@ -100,7 +107,9 @@ export function startCallMetrics(options: CallMetricsOptions) {
     });
     const starts = new Map<string, { at: number; key: unknown; bound?: boolean }>();
     const count = (n: number) => Math.min(2147483647, n);
-    const windowAt = (slot: number, previous?: EnvironmentLoad) => ({ jobs: queue ? new Map<number, number[]>() : undefined, load: mask ? new EnvironmentLoad(previous) : undefined, slot, rows: [] as number[][], overflow: 0, samples: 0 });
+    const windowAt = (slot: number, previous?: EnvironmentLoad) => ({
+        pressure: pressureEnabled ? Array<number>(33).fill(0) : undefined,
+        jobs: queue ? new Map<number, number[]>() : undefined, load: mask ? new EnvironmentLoad(previous) : undefined, slot, rows: [] as number[][], overflow: 0, samples: 0 });
     let current = windowAt(Math.floor(Date.now() / period));
     let pending: ReturnType<typeof windowAt> | undefined;
     let drops = 0, gaps = 0;
@@ -120,6 +129,7 @@ export function startCallMetrics(options: CallMetricsOptions) {
             drops = count(drops + current.samples);
         }
         pending = skipped ? windowAt(slot - 1, current.load) : current;
+        if (skipped) pending.pressure = undefined;
         current = windowAt(slot, current.load);
     }
 
@@ -249,7 +259,27 @@ export function startCallMetrics(options: CallMetricsOptions) {
             }
         };
     });
-    let negotiated = false, queueNegotiated = false;
+    if (pressureEnabled) observePressure((event, value = 0, extra = 0, more = 0) => {
+        const slot = Math.floor(Date.now() / period);
+        advance(slot);
+        const row = current.pressure;
+        if (!row || slot < current.slot) return;
+        if (event === "slots") {
+            row.splice(26, 3, value, extra, more);
+        } else if (event === "depth") {
+            row.splice(29, 4, 1, value - extra, extra, Number(value === 257));
+        } else if (event === "probe") {
+            const us = Math.round(value * 1000);
+            row[10]++;
+            row[11] += us;
+            let i = 0;
+            while (us > upperMs[i] * 1000) i++;
+            row[12 + i]++;
+        } else {
+            row[pressureCounters[event]]++;
+        }
+    }, options.queueDepth === true);
+    let negotiated = false, queueNegotiated = false, pressureNegotiated = false;
 
     async function sendPending() {
         for (const [key, start] of starts)
@@ -261,12 +291,12 @@ export function startCallMetrics(options: CallMetricsOptions) {
         advance(now);
         if (!pending || now <= pending.slot) return;
 
-        const { slot, rows, overflow, samples, jobs, load: detail } = pending;
+        const { slot, rows, overflow, samples, jobs, pressure, load: detail } = pending;
         pending = undefined;
         const batch = { v: 1, catalog: catalogHash, revision, slot, drops, gaps, overflow, rows: rows.filter(Boolean) };
         drops = gaps = 0;
         let body = JSON.stringify(batch);
-        let payload: typeof batch & { jobs?: number[][] } = batch;
+        let payload: typeof batch & { jobs?: number[][]; pressure?: number[] } = batch;
         if (jobs && queueNegotiated) {
             const values = [...jobs.values()];
             if (values.every(row => row.every(n => Number.isSafeInteger(n) && n >= 0 && n < 2 ** 46))) {
@@ -276,6 +306,14 @@ export function startCallMetrics(options: CallMetricsOptions) {
                     payload = extended;
                     body = wire;
                 }
+            }
+        }
+        if (pressure && pressureNegotiated && pressure.every(n => Number.isSafeInteger(n) && n >= 0 && n < 2 ** 44)) {
+            const extended = { ...payload, pressure };
+            const wire = JSON.stringify(extended);
+            if (wire.length <= 16384) {
+                payload = extended;
+                body = wire;
             }
         }
         if (detail && negotiated) {
@@ -289,6 +327,7 @@ export function startCallMetrics(options: CallMetricsOptions) {
         const ack = body.length <= 16384 && (await post(url, token, body) || (!closed && await post(url, token, body)));
         negotiated = !!mask && !!ack && ack.load === "1-" + keyId;
         queueNegotiated = queue && !!ack && ack.queue;
+        pressureNegotiated = queueNegotiated && !!ack && ack.pressure;
         if (ack) return;
         gaps = count(gaps + batch.gaps + 1);
         drops = count(drops + batch.drops + samples);
@@ -336,6 +375,7 @@ export function startCallMetrics(options: CallMetricsOptions) {
                 observeRequests();
             }
             if (queue) observeQueueAttempts();
+            if (pressureEnabled) observePressure();
             starts.clear();
             current.rows.length = 0;
             pending = undefined;
