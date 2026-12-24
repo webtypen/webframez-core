@@ -21,6 +21,8 @@ var __rest = (this && this.__rest) || function (s, e) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.ModelAuth = exports.AuthScope = exports.AuthLoginError = void 0;
+const AuthUnavailableError_1 = require("./AuthUnavailableError");
+const Policy_1 = require("./Policy");
 const bcryptjs_1 = require("bcryptjs");
 const routing_1 = require("../routing");
 const Config_1 = require("../Config");
@@ -117,6 +119,14 @@ class AuthScope extends WebAuth_1.WebAuth {
             if (mode === "all")
                 yield Auth_1.Auth.revokeUserSessions(model, subject);
         }), (_h = modelOptions.session) === null || _h === void 0 ? void 0 : _h.database);
+    }
+    revokeAll(user) {
+        return __awaiter(this, void 0, void 0, function* () {
+            const subject = typeof user === "string" ? user : user[this.fields.primaryKey];
+            if (subject == null)
+                throw new Error("Missing session subject.");
+            yield this.sessions.revokeAll(String(subject));
+        });
     }
     configureRoutes(basePath, loginPath) {
         this.authPaths = { basePath, loginPath: loginPath || `${basePath}/login` };
@@ -278,7 +288,7 @@ class AuthScope extends WebAuth_1.WebAuth {
             return auth;
         });
     }
-    attachContext(req, session, active) {
+    attachContext(req, session, active, res) {
         return __awaiter(this, void 0, void 0, function* () {
             const user = this.sessionUsers.get(session);
             if (!user)
@@ -286,6 +296,40 @@ class AuthScope extends WebAuth_1.WebAuth {
             if (active)
                 yield this.sessions.touch(session);
             const auth = { user, session };
+            const current = () => {
+                if (req.auth !== auth || !this.contexts.has(auth))
+                    throw new Policy_1.AuthorizationError();
+            };
+            const operations = {
+                can: (permission) => __awaiter(this, void 0, void 0, function* () {
+                    var _a, _b;
+                    current();
+                    return !!permission && (yield ((_b = (_a = this.modelOptions).can) === null || _b === void 0 ? void 0 : _b.call(_a, req, permission))) === true;
+                }),
+                authorize: (policy, action, ...args) => __awaiter(this, void 0, void 0, function* () {
+                    current();
+                    yield Policy_1.Policy.authorize(req, policy, action, ...args);
+                }),
+                logout: () => __awaiter(this, void 0, void 0, function* () {
+                    current();
+                    if (this.modelOptions.transport === "bearer")
+                        yield this.logoutBearer(req);
+                    else if (res)
+                        yield this.logout(req, res);
+                    else
+                        throw new Policy_1.AuthorizationError();
+                    req.auth = null;
+                    this.contexts.delete(auth);
+                }),
+                logoutOtherDevices: () => __awaiter(this, void 0, void 0, function* () {
+                    current();
+                    if (req.method !== "POST")
+                        throw new Policy_1.AuthorizationError();
+                    yield this.sessions.revokeOthers(session);
+                }),
+            };
+            for (const [name, value] of Object.entries(operations))
+                Object.defineProperty(auth, name, { value });
             this.contexts.add(auth);
             if (this.modelOptions.onAuthenticate)
                 yield this.modelOptions.onAuthenticate(auth, req);
@@ -309,7 +353,7 @@ class AuthScope extends WebAuth_1.WebAuth {
             if (!token)
                 return null;
             const session = yield this.sessions.authenticate(token);
-            return session ? this.attachContext(req, session, this.modelOptions.trackActivity !== false) : null;
+            return session ? this.attachContext(req, session, this.modelOptions.trackActivity !== false, res) : null;
         });
     }
     /** Resolve a fresh validated session and its model; never trusts a client-supplied req.auth. */
@@ -327,7 +371,7 @@ class AuthScope extends WebAuth_1.WebAuth {
                 return bound;
             Object.defineProperty(req, "auth", { value: null, writable: true, configurable: true, enumerable: false });
             const session = (yield _super.authenticate.call(this, req)) || (res ? yield _super.resume.call(this, req, res) : null);
-            return session ? this.attachContext(req, session, this.modelOptions.trackActivity !== false) : null;
+            return session ? this.attachContext(req, session, this.modelOptions.trackActivity !== false, res) : null;
         });
     }
     /** For integrations whose authenticated User was established by another trusted transport. */
@@ -407,6 +451,8 @@ class AuthScope extends WebAuth_1.WebAuth {
                 return next(true);
             }
             catch (error) {
+                if (error instanceof AuthUnavailableError_1.AuthUnavailableError)
+                    return reject(503, error.response());
                 if (!(error instanceof WebAuth_1.WebAuthError))
                     throw error;
                 res.status(error.status).send({ status: "error", code: "invalid_csrf" });
@@ -431,7 +477,16 @@ class AuthScope extends WebAuth_1.WebAuth {
                     }
                     if (operation === "refresh") {
                         const token = (_a = req.body) === null || _a === void 0 ? void 0 : _a.refresh_token;
-                        const pair = typeof token === "string" ? yield this.sessions.refresh(token) : null;
+                        let pair;
+                        try {
+                            pair = typeof token === "string" ? yield this.sessions.refresh(token) : null;
+                        }
+                        catch (error) {
+                            // The policy runs before the atomic token exchange. Only that explicit denial is retryable.
+                            if (error instanceof AuthUnavailableError_1.AuthUnavailableError)
+                                return res.status(503).send(Object.assign(Object.assign({}, error.response()), { refresh_consumed: false }));
+                            throw error;
+                        }
                         if (!pair)
                             throw new AuthLoginError("unauthorized", 401, this.message("unauthorized"));
                         return res.send(Object.assign({ status: "success" }, pair));
@@ -453,6 +508,8 @@ class AuthScope extends WebAuth_1.WebAuth {
                 return res.send(Object.assign(Object.assign({}, (loginResponse ? yield loginResponse(req, session) : {})), { status: "success" }));
             }
             catch (error) {
+                if (error instanceof AuthUnavailableError_1.AuthUnavailableError)
+                    return res.status(503).send(error.response());
                 const code = error instanceof AuthLoginError ? error.code : error instanceof WebAuth_1.WebAuthError
                     ? error.message === "Invalid request origin." ? "invalid_origin" : error.status === 401 ? "unauthorized" : "invalid_csrf" : "server_error";
                 if (!(error instanceof WebAuth_1.WebAuthError))

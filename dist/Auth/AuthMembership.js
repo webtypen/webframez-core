@@ -95,7 +95,7 @@ class AuthMembership {
                 }
                 const membership = yield query.first();
                 if (membership)
-                    return membership;
+                    return !this.options.allow || (yield this.options.allow(membership, resource, user)) ? membership : null;
             }
             return null;
         });

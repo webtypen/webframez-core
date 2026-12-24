@@ -354,6 +354,18 @@ export class SessionAuth {
         if (result.matchedCount) await this.revoked({ sessionId: String(id) });
     }
 
+    async revokeOthers(session: AuthSession): Promise<void> {
+        const id = this.sessionId(session.id);
+        if (id == null) throw new Error("Invalid current session.");
+        const filter = { ...this.scope, _subject: this.ids().create(session.subject), _id: { $ne: id }, revokedAt: null };
+        const rows = await this.rows();
+        const others = await rows.find(filter).toArray();
+        for (const row of others) {
+            const result = await rows.updateOne({ ...filter, _id: row._id }, { $set: { revokedAt: Date.now() } });
+            if (result.matchedCount) await this.revoked({ sessionId: String(row._id) });
+        }
+    }
+
     async revokeAll(subject: string): Promise<void> {
         authText(subject, "subject");
         const id = this.ids().create(subject);

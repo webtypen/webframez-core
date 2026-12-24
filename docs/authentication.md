@@ -725,3 +725,87 @@ unsubscribe function on shutdown. Events are local to the process. A
 multiprocess deployment must forward invalidations through its server-side
 adapter and still revalidate sessions periodically to cover expiry and missed
 events. Listener errors go to the central error handler.
+
+## Typed guards and controller policies
+
+Use TypeScript with `experimentalDecorators` and register classes in the existing auth config.
+Each session guard creates one regular named scope. Keep the existing key, audience, issuer,
+session options and model when adopting this syntax for an established application.
+
+```ts
+class TeamMembership extends Membership<TeamMember> {
+    model = TeamMember;
+    resource = Team;
+    resourceKey = "_team";
+}
+
+class ManagerAuth extends BearerGuard<User> {
+    model = User;
+    session = { access: "15m", idle: "7d", lifetime: "30d" };
+    memberships = { team: TeamMembership };
+
+    allowUser(user: User) {
+        return user.is_active === true;
+    }
+}
+
+export default defineAuth({ default: "manager", guards: { manager: ManagerAuth } });
+```
+
+`CookieGuard` uses Core's existing cookie and CSRF checks. `CustomGuard` authenticates each
+request independently. Its specializations `ApiKeyGuard` and `DeviceGuard` extract credentials
+from headers and require an application-defined `verify` method. Only session guards may
+register login and refresh routes with `Route.auth("/api/auth", { guard: ManagerAuth })`.
+
+```ts
+@Authenticated(ManagerAuth)
+@MemberOf(TeamMembership)
+class CustomerController extends Controller {
+    @Can(CustomerPolicy, "view", "body._id")
+    async show(req: AuthenticatedRequest<User>, res: Response) {
+        const team = req.auth.memberships!.team.resource;
+        return res.send(await Customers.show(team, req.body._id));
+    }
+}
+
+Route.post("/api/customer", "CustomerController@show");
+```
+
+The router reads metadata from registered controller names at route registration. A direct
+method call does not run middleware. Keep access checks in services shared with other
+transports. Class and method rules accumulate, including inherited rules. A route may use
+`@Guest()` or `@Authenticated()`. After authentication the router runs any
+`@UseMiddleware("env")`, then membership and permission checks. `@Can("customers.read")`
+delegates to the guard's `can(req, permission)`. A policy extends `Policy` and implements a
+method such as `view(req, id)`. Validate the ID and check the record against the verified
+membership. Only an explicit true grants access. Missing policy inputs deny access.
+
+Session requests support `await req.auth.can(permission)`, `await req.auth.authorize(CustomerPolicy,
+"view", id)` and, on POST, `await req.auth.logout()` or `await req.auth.logoutOtherDevices()`.
+Use `await Auth.guard(ManagerAuth).revokeAll(user)` to revoke all sessions for that subject in
+this scope.
+
+## Bearer session recovery
+
+```ts
+const client = createAuthClient({
+    transport: "bearer",
+    endpoint: "https://api.example/api/auth",
+    probeUrl: "/api/status",
+    storage,
+    session: { recoverOnFocus: true, recoverOnReconnect: true, synchronizeTabs: true },
+});
+```
+
+Import the client from the `bearer-auth-client` entry point. Supply asynchronous
+`load(key)`, `save(key, tokens)` and `clear(key)` methods. Use shared storage per API
+and session key and preserve the `refresh_pending` marker. Requests via `client.fetch`
+match the same origin and the `/api/` prefix by default. Narrow that path with `matches`.
+Web Locks coordinate tabs where supported. The optional public GET probe runs before
+rotation. Subscribe to `getSnapshot()` via `subscribe` and call `dispose()` on teardown.
+
+If a session authority is temporarily unreachable, throw `AuthUnavailableError` in
+`allowSession`. The client retains the refresh secret on a failed probe or an explicit
+503 with `auth_unavailable` and `refresh_consumed: false`. An ambiguous exchange requires
+a new sign-in or trusted SSO handoff (`auth_recovery_required`). Replaying a possibly
+consumed token could revoke the session. A definitive 401 clears the session.

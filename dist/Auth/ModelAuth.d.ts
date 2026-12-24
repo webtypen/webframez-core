@@ -1,3 +1,5 @@
+import { PolicyAction, PolicyClass } from "./Policy";
+import type { SessionGuardClass } from "./Guards";
 import { Model } from "../Database/Model";
 import { Request } from "../Router/Request";
 import type { Response } from "../Router/Response";
@@ -9,6 +11,12 @@ export type AuthContext<TUser extends Model = Model> = {
     user: TUser;
     session: AuthSession;
     memberships?: Record<string, AuthMembershipContext>;
+};
+export type RequestAuthorization = {
+    can(permission: string): Promise<boolean>;
+    authorize<T extends PolicyClass>(policy: T, action: PolicyAction<T>, ...args: unknown[]): Promise<void>;
+    logout(): Promise<void>;
+    logoutOtherDevices(): Promise<void>;
 };
 export type AuthSnapshot<TUser = Record<string, unknown>> = {
     user: TUser;
@@ -41,6 +49,7 @@ export type ModelAuthOptions = Partial<WebAuthOptions> & {
     verifyPassword?: (password: string, storedHash: string) => boolean | Promise<boolean>;
     memberships?: Record<string, AuthMembershipOptions>;
     isSessionAllowed?: (session: AuthSession, user: Model) => boolean | Promise<boolean>;
+    can?: (req: Request, permission: string) => boolean | Promise<boolean>;
     isUserAllowed?: (user: Model) => boolean | Promise<boolean>;
     beforeLogin?: AuthActionHook;
     afterLogin?: AuthActionHook;
@@ -55,6 +64,7 @@ export type AuthActionHook = (req: Request, user: Model, scope: AuthScope) => vo
 export type AuthOperation = "csrf" | "login" | "logout" | "refresh";
 export type AuthRouteOptions = Partial<ModelAuthOptions> & {
     auth?: string;
+    guard?: SessionGuardClass;
     loginPath?: string;
     loginResponse?: (req: Request, session: AuthSession) => object | Promise<object>;
     middleware?: string[];
@@ -73,6 +83,7 @@ export declare class AuthScope extends WebAuth {
     private readonly sessionUsers;
     private readonly fields;
     constructor(modelOptions: ModelAuthOptions);
+    revokeAll(user: Model | string): Promise<void>;
     configureRoutes(basePath: string, loginPath?: string): void;
     get browserConfiguration(): {
         basePath: string;

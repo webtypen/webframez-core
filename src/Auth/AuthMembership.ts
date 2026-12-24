@@ -1,3 +1,4 @@
+import type { Membership } from "./Membership";
 import { Model } from "../Database/Model";
 
 export type AuthMembershipCondition = { field: string; operator: "=" | "!="; value: unknown };
@@ -11,6 +12,8 @@ export type AuthMembershipBinding = {
 export type AuthMembershipOptions = {
     model: typeof Model;
     bindings: readonly AuthMembershipBinding[];
+    definition?: new () => Membership;
+    allow?: (member: Model, resource: Model, user: Model) => boolean | Promise<boolean>;
     /** Optionally bind this membership to the environment selected by a federated session. */
     sessionEnvironmentKey?: string;
     conditions?: readonly AuthMembershipCondition[];
@@ -94,7 +97,7 @@ export class AuthMembership {
                 query = query.where(condition.field, condition.operator, condition.value);
             }
             const membership = await query.first();
-            if (membership) return membership as TMembership;
+            if (membership) return !this.options.allow || await this.options.allow(membership, resource, user) ? membership as TMembership : null;
         }
         return null;
     }

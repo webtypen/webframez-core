@@ -316,6 +316,21 @@ class SessionAuth {
                 yield this.revoked({ sessionId: String(id) });
         });
     }
+    revokeOthers(session) {
+        return __awaiter(this, void 0, void 0, function* () {
+            const id = this.sessionId(session.id);
+            if (id == null)
+                throw new Error("Invalid current session.");
+            const filter = Object.assign(Object.assign({}, this.scope), { _subject: this.ids().create(session.subject), _id: { $ne: id }, revokedAt: null });
+            const rows = yield this.rows();
+            const others = yield rows.find(filter).toArray();
+            for (const row of others) {
+                const result = yield rows.updateOne(Object.assign(Object.assign({}, filter), { _id: row._id }), { $set: { revokedAt: Date.now() } });
+                if (result.matchedCount)
+                    yield this.revoked({ sessionId: String(row._id) });
+            }
+        });
+    }
     revokeAll(subject) {
         return __awaiter(this, void 0, void 0, function* () {
             (0, AuthSecurity_1.authText)(subject, "subject");

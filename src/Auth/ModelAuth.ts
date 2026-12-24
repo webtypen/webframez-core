@@ -1,3 +1,6 @@
+import { AuthUnavailableError } from "./AuthUnavailableError";
+import { AuthorizationError, Policy, PolicyAction, PolicyClass } from "./Policy";
+import type { SessionGuardClass } from "./Guards";
 import { compare, hash } from "bcryptjs";
 import { appPath } from "../routing";
 import { Config } from "../Config";
@@ -12,6 +15,13 @@ import { SessionAuth, AuthSession, SessionAuthOptions } from "./SessionAuth";
 import { WebAuth, WebAuthError, WebAuthOptions } from "./WebAuth";
 
 export type AuthContext<TUser extends Model = Model> = { user: TUser; session: AuthSession; memberships?: Record<string, AuthMembershipContext> };
+
+export type RequestAuthorization = {
+    can(permission: string): Promise<boolean>;
+    authorize<T extends PolicyClass>(policy: T, action: PolicyAction<T>, ...args: unknown[]): Promise<void>;
+    logout(): Promise<void>;
+    logoutOtherDevices(): Promise<void>;
+};
 
 export type AuthSnapshot<TUser = Record<string, unknown>> = { user: TUser; session: AuthSession };
 
@@ -40,6 +50,7 @@ export type ModelAuthOptions = Partial<WebAuthOptions> & {
     verifyPassword?: (password: string, storedHash: string) => boolean | Promise<boolean>;
     memberships?: Record<string, AuthMembershipOptions>;
     isSessionAllowed?: (session: AuthSession, user: Model) => boolean | Promise<boolean>;
+    can?: (req: Request, permission: string) => boolean | Promise<boolean>;
     isUserAllowed?: (user: Model) => boolean | Promise<boolean>;
     beforeLogin?: AuthActionHook;
     afterLogin?: AuthActionHook;
@@ -64,6 +75,7 @@ export type AuthOperation = "csrf" | "login" | "logout" | "refresh";
 
 export type AuthRouteOptions = Partial<ModelAuthOptions> & {
     auth?: string;
+    guard?: SessionGuardClass;
     loginPath?: string;
     loginResponse?: (req: Request, session: AuthSession) => object | Promise<object>;
     middleware?: string[];
@@ -150,6 +162,12 @@ export class AuthScope extends WebAuth {
                 await this.sessions.revokeAll(subject);
                 if (mode === "all") await Auth.revokeUserSessions(model, subject);
             }, modelOptions.session?.database);
+    }
+
+    async revokeAll(user: Model | string) {
+        const subject = typeof user === "string" ? user : user[this.fields.primaryKey];
+        if (subject == null) throw new Error("Missing session subject.");
+        await this.sessions.revokeAll(String(subject));
     }
 
     configureRoutes(basePath: string, loginPath?: string): void {
@@ -277,11 +295,38 @@ export class AuthScope extends WebAuth {
         return auth;
     }
 
-    private async attachContext<TUser extends Model>(req: Request, session: AuthSession, active: boolean): Promise<AuthContext<TUser> | null> {
+    private async attachContext<TUser extends Model>(req: Request, session: AuthSession, active: boolean, res?: Response): Promise<AuthContext<TUser> | null> {
         const user = this.sessionUsers.get(session);
         if (!user) return null;
         if (active) await this.sessions.touch(session);
         const auth = { user, session };
+        const current = () => {
+            if (req.auth !== auth || !this.contexts.has(auth)) throw new AuthorizationError();
+        };
+        const operations: RequestAuthorization = {
+            can: async permission => {
+                current();
+                return !!permission && await this.modelOptions.can?.(req, permission) === true;
+            },
+            authorize: async (policy, action, ...args) => {
+                current();
+                await Policy.authorize(req, policy, action, ...args);
+            },
+            logout: async () => {
+                current();
+                if (this.modelOptions.transport === "bearer") await this.logoutBearer(req);
+                else if (res) await this.logout(req, res);
+                else throw new AuthorizationError();
+                req.auth = null;
+                this.contexts.delete(auth);
+            },
+            logoutOtherDevices: async () => {
+                current();
+                if (req.method !== "POST") throw new AuthorizationError();
+                await this.sessions.revokeOthers(session);
+            },
+        };
+        for (const [name, value] of Object.entries(operations)) Object.defineProperty(auth, name, { value });
         this.contexts.add(auth);
         if (this.modelOptions.onAuthenticate) await this.modelOptions.onAuthenticate(auth, req);
         req.auth = auth;
@@ -299,7 +344,7 @@ export class AuthScope extends WebAuth {
         const token = /^Bearer ([A-Za-z0-9_-]{1,128}\.[A-Za-z0-9_-]{43})$/i.exec(header)?.[1];
         if (!token) return null;
         const session = await this.sessions.authenticate(token);
-        return session ? this.attachContext<TUser>(req, session, this.modelOptions.trackActivity !== false) : null;
+        return session ? this.attachContext<TUser>(req, session, this.modelOptions.trackActivity !== false, res) : null;
     }
 
     /** Resolve a fresh validated session and its model; never trusts a client-supplied req.auth. */
@@ -310,7 +355,7 @@ export class AuthScope extends WebAuth {
         if (bound && req.auth === bound) return bound as AuthContext<TUser>;
         Object.defineProperty(req, "auth", { value: null, writable: true, configurable: true, enumerable: false });
         const session = await super.authenticate(req) || (res ? await super.resume(req, res) : null);
-        return session ? this.attachContext<TUser>(req, session, this.modelOptions.trackActivity !== false) : null;
+        return session ? this.attachContext<TUser>(req, session, this.modelOptions.trackActivity !== false, res) : null;
     }
 
     /** For integrations whose authenticated User was established by another trusted transport. */
@@ -374,6 +419,7 @@ export class AuthScope extends WebAuth {
                 }
                 return next(true);
             } catch (error) {
+                if (error instanceof AuthUnavailableError) return reject(503, error.response());
                 if (!(error instanceof WebAuthError)) throw error;
                 res.status(error.status).send({ status: "error", code: "invalid_csrf" });
                 res.end();
@@ -391,7 +437,14 @@ export class AuthScope extends WebAuth {
                 if (operation === "logout") { await this.logoutBearer(req); return res.send({ status: "success" }); }
                 if (operation === "refresh") {
                     const token = req.body?.refresh_token;
-                    const pair = typeof token === "string" ? await this.sessions.refresh(token) : null;
+                    let pair;
+                    try {
+                        pair = typeof token === "string" ? await this.sessions.refresh(token) : null;
+                    } catch (error) {
+                        // The policy runs before the atomic token exchange. Only that explicit denial is retryable.
+                        if (error instanceof AuthUnavailableError) return res.status(503).send({ ...error.response(), refresh_consumed: false });
+                        throw error;
+                    }
                     if (!pair) throw new AuthLoginError("unauthorized", 401, this.message("unauthorized"));
                     return res.send({ status: "success", ...pair });
                 }
@@ -404,6 +457,7 @@ export class AuthScope extends WebAuth {
             const session = await this.login(req, res);
             return res.send({ ...(loginResponse ? await loginResponse(req, session) : {}), status: "success" });
         } catch (error) {
+            if (error instanceof AuthUnavailableError) return res.status(503).send(error.response());
             const code: AuthErrorCode = error instanceof AuthLoginError ? error.code : error instanceof WebAuthError
                 ? error.message === "Invalid request origin." ? "invalid_origin" : error.status === 401 ? "unauthorized" : "invalid_csrf" : "server_error";
             if (!(error instanceof WebAuthError)) console.error(error);

@@ -1,3 +1,4 @@
+import { controllerMiddleware } from "../Auth/decorators";
 import { DataActivity } from "../DataActivity/DataActivity";
 import { Config } from "../Config";
 import { normalizeBasename } from "../routing";
@@ -225,6 +226,10 @@ class RouterFacade {
             const stringComponent = this.dissolveStringComponent(component, path);
             routeConf.controller = stringComponent.controller;
             routeConf.method_name = stringComponent.method_name;
+            const middleware = controllerMiddleware(routeConf.controller, routeConf.method_name);
+            if (middleware.length) routeConf.options = { ...options, middleware: [
+                ...(routeConf.options?.middleware || []), ...middleware,
+            ] };
         } else {
             routeConf.component = component;
         }
@@ -960,7 +965,7 @@ class RouterFacade {
         }
 
         for (let middlewareKey of route.options.middleware) {
-            const middleware = this.kernel.middleware[middlewareKey];
+            const middleware = typeof middlewareKey === "function" ? middlewareKey : this.kernel.middleware[middlewareKey];
             if (!middleware) {
                 throw new Error("Unknown middleware `" + middlewareKey + "` ...");
             }

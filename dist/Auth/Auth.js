@@ -10,6 +10,7 @@ var __awaiter = (this && this.__awaiter) || function (thisArg, _arguments, P, ge
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.authRoute = exports.Auth = exports.AuthFacade = void 0;
+const Guards_1 = require("./Guards");
 const Config_1 = require("../Config");
 const Model_1 = require("../Database/Model");
 const ModelAuth_1 = require("./ModelAuth");
@@ -38,7 +39,24 @@ class AuthFacade {
             this.scopes.set(key, scope);
         this.initialized = true;
     }
-    scope(key = "main") {
+    guardKey(guard) {
+        var _a;
+        if (typeof guard === "string")
+            return guard;
+        if (!guard)
+            return (_a = Config_1.Config.get("auth.default")) !== null && _a !== void 0 ? _a : "main";
+        const entry = Object.entries(Config_1.Config.get("auth.guards") || {}).find(([, Type]) => Type === guard);
+        if (!entry)
+            throw new Error("Unregistered auth guard: " + guard.name);
+        return entry[0];
+    }
+    guard(guard) {
+        const name = this.guardKey(guard);
+        const guards = Config_1.Config.get("auth.guards");
+        const Type = guards && Object.prototype.hasOwnProperty.call(guards, name) ? guards[name] : null;
+        return (Type === null || Type === void 0 ? void 0 : Type.prototype) instanceof Guards_1.CustomGuard ? new Type() : this.scope(name);
+    }
+    scope(key = this.guardKey()) {
         this.init();
         const scope = this.scopes.get(key);
         if (!scope)
@@ -67,6 +85,6 @@ class AuthFacade {
 exports.AuthFacade = AuthFacade;
 exports.Auth = new AuthFacade();
 function authRoute(operation, options) {
-    return (req, res) => exports.Auth.scope(options.auth || "main").handle(operation, req, res, options.loginResponse);
+    return (req, res) => { var _a; return exports.Auth.scope((_a = options.auth) !== null && _a !== void 0 ? _a : exports.Auth.guardKey(options.guard)).handle(operation, req, res, options.loginResponse); };
 }
 exports.authRoute = authRoute;

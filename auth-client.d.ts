@@ -9,3 +9,5 @@ export type AuthClientOptions = {
 export declare function createAuthFetch(options?: AuthClientOptions, originalFetch?: typeof fetch): typeof fetch;
 
 export declare function installAuthForms(options?: AuthClientOptions & { fetch?: typeof fetch }): () => void;
+
+export { createAuthClient, BearerClientOptions, BearerClient, AuthClientState } from "./bearer-auth-client";

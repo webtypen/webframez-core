@@ -78,3 +78,5 @@ exports.installAuthForms = function installAuthForms(options = {}) {
     document.addEventListener("submit", listener, true);
     return () => document.removeEventListener("submit", listener, true);
 };
+
+exports.createAuthClient = (...args) => require("./bearer-auth-client").createAuthClient(...args);

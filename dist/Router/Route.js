@@ -87,7 +87,11 @@ class RouteFacade {
     }
     /** Register CSRF, model login, logout and refresh using the browser auth contract. */
     auth(prefix, options = {}) {
-        const { auth = "main", loginPath, loginResponse, middleware, domains } = options, overrides = __rest(options, ["auth", "loginPath", "loginResponse", "middleware", "domains"]);
+        const { guard, auth = Auth_1.Auth.guardKey(guard), loginPath, loginResponse, middleware, domains } = options, overrides = __rest(options, ["guard", "auth", "loginPath", "loginResponse", "middleware", "domains"]);
+        if (guard && options.auth && auth !== Auth_1.Auth.guardKey(guard))
+            throw new Error("Conflicting route guards.");
+        if (guard)
+            Auth_1.Auth.scope(auth);
         if (typeof auth !== "string" || !/^[A-Za-z0-9_-]+$/.test(auth))
             throw new Error("Route.auth expects an auth scope key.");
         if (Object.keys(overrides).length) {

@@ -13,6 +13,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.Router = void 0;
+const decorators_1 = require("../Auth/decorators");
 const DataActivity_1 = require("../DataActivity/DataActivity");
 const Config_1 = require("../Config");
 const routing_1 = require("../routing");
@@ -158,6 +159,7 @@ class RouterFacade {
      * @param options
      */
     register(type, path, component, options) {
+        var _a;
         if (this.basename) {
             path = this.basename + path;
         }
@@ -169,6 +171,11 @@ class RouterFacade {
             const stringComponent = this.dissolveStringComponent(component, path);
             routeConf.controller = stringComponent.controller;
             routeConf.method_name = stringComponent.method_name;
+            const middleware = (0, decorators_1.controllerMiddleware)(routeConf.controller, routeConf.method_name);
+            if (middleware.length)
+                routeConf.options = Object.assign(Object.assign({}, options), { middleware: [
+                        ...(((_a = routeConf.options) === null || _a === void 0 ? void 0 : _a.middleware) || []), ...middleware,
+                    ] });
         }
         else {
             routeConf.component = component;
@@ -810,7 +817,7 @@ class RouterFacade {
                 return;
             }
             for (let middlewareKey of route.options.middleware) {
-                const middleware = this.kernel.middleware[middlewareKey];
+                const middleware = typeof middlewareKey === "function" ? middlewareKey : this.kernel.middleware[middlewareKey];
                 if (!middleware) {
                     throw new Error("Unknown middleware `" + middlewareKey + "` ...");
                 }

@@ -1,3 +1,4 @@
+import type { Membership } from "./Membership";
 import { Model } from "../Database/Model";
 export type AuthMembershipCondition = {
     field: string;
@@ -19,6 +20,8 @@ export type AuthMembershipBinding = {
 export type AuthMembershipOptions = {
     model: typeof Model;
     bindings: readonly AuthMembershipBinding[];
+    definition?: new () => Membership;
+    allow?: (member: Model, resource: Model, user: Model) => boolean | Promise<boolean>;
     /** Optionally bind this membership to the environment selected by a federated session. */
     sessionEnvironmentKey?: string;
     conditions?: readonly AuthMembershipCondition[];

@@ -19,3 +19,9 @@ export * from "./ExternalOAuth/ExternalOAuthTypes";
 export { ExternalOAuthApps } from "./ExternalOAuth/ExternalOAuthApps";
 
 export * from "./PermissionResolver";
+export * from "./Guards";
+export * from "./Membership";
+export * from "./Policy";
+export * from "./AuthUnavailableError";
+export { Authenticated, Guest, MemberOf, Can, UseMiddleware } from "./decorators";
+export type { AuthenticatedRequest } from "./decorators";

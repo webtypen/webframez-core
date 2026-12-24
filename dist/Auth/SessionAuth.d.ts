@@ -98,6 +98,7 @@ export declare class SessionAuth {
     /** Persist activity with a one-minute throttle; authorization does not depend on this timestamp. */
     touch(session: AuthSession): Promise<void>;
     revoke(sessionId: string): Promise<void>;
+    revokeOthers(session: AuthSession): Promise<void>;
     revokeAll(subject: string): Promise<void>;
     list(subject: string): Promise<AuthSession[]>;
     /** Run periodically; authorization checks never depend on cleanup scheduling. */
