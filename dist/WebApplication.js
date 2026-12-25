@@ -123,6 +123,7 @@ class WebApplication {
             mode: options && options.mode ? options.mode : null,
             kernel: options && options.kernel ? options.kernel : null,
             basename: options === null || options === void 0 ? void 0 : options.basename,
+            maxRequestBodySizeBytes: options === null || options === void 0 ? void 0 : options.maxRequestBodySizeBytes,
             routesFunction: options && options.routesFunction ? options.routesFunction : null,
             tempDir: options && options.tempDir ? options.tempDir : null,
         });
