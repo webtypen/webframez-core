@@ -36,3 +36,25 @@ test("WebApplication forwards body limits and restores the default on a fresh bo
         }
     }
 });
+
+test("the parser drains a rejected upload without concatenating or parsing the accepted prefix", async t => {
+    t.mock.method(Server.prototype, "listen", function () { return this; });
+    const body = '{"proof":"accepted prefix"}';
+    const app = new WebApplication();
+    t.after(() => app.close());
+    app.boot({ maxRequestBodySizeBytes: Buffer.byteLength(body), routesFunction() {} });
+
+    const req = new PassThrough();
+    req.headers = { "content-type": "application/json" };
+    const concat = t.mock.method(Buffer, "concat");
+    const parse = t.mock.method(JSON, "parse");
+    const rejected = assert.rejects(Router.parseRequestBody(req), { statusCode: 413 });
+    const drained = new Promise(resolve => req.once("end", resolve));
+    req.write(body);
+    req.write("!");
+    await rejected;
+    req.end("more rejected bytes");
+    await drained;
+    assert.equal(concat.mock.calls.some(call => call.arguments[0]?.[0]?.toString() === body), false);
+    assert.equal(parse.mock.calls.some(call => call.arguments[0] === body), false);
+});

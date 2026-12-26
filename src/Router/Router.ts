@@ -1068,10 +1068,13 @@ class RouterFacade {
             const maxBodySize = this.maxRequestBodySizeBytes;
 
             req.on("data", (chunk: any) => {
+                // Keep draining the socket after rejection without buffering any further bytes.
+                if (settled) return;
                 const chunkBuffer: Buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
                 bodyLength += chunkBuffer.length;
 
                 if (maxBodySize !== null && maxBodySize !== undefined && maxBodySize >= 0 && bodyLength > maxBodySize) {
+                    chunks.length = 0;
                     const error: any = new Error("Payload too large");
                     error.statusCode = 413;
                     safeReject(error);
@@ -1082,7 +1085,9 @@ class RouterFacade {
             });
 
             req.on("end", () => {
+                if (settled) return;
                 const body = Buffer.concat(chunks as Uint8Array[]);
+                chunks.length = 0;
 
                 // Content-Type Verarbeitung
                 if (contentType.includes("application/json")) {
