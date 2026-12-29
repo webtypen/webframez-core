@@ -107,6 +107,7 @@ export class WebApplication {
             mode: options && options.mode ? options.mode : null,
             kernel: options && options.kernel ? options.kernel : null,
             basename: options?.basename,
+            maxRequestBodySizeBytes: options?.maxRequestBodySizeBytes,
             routesFunction: options && options.routesFunction ? options.routesFunction : null,
             tempDir: options && options.tempDir ? options.tempDir : null,
         });
