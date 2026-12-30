@@ -56,9 +56,9 @@ class WebframezHooksFacade {
         this.handlers = {};
         return this;
     }
-    hasListeners(eventName) {
-        var _a;
-        return (((_a = this.handlers[eventName]) === null || _a === void 0 ? void 0 : _a.size) || 0) > 0;
+    hasListeners(eventName, handler) {
+        var _a, _b;
+        return handler ? ((_a = this.handlers[eventName]) === null || _a === void 0 ? void 0 : _a.has(handler)) === true : (((_b = this.handlers[eventName]) === null || _b === void 0 ? void 0 : _b.size) || 0) > 0;
     }
     emit(eventName, context) {
         return __awaiter(this, void 0, void 0, function* () {

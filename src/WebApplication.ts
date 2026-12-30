@@ -1,3 +1,4 @@
+import { InteractiveHttpDrain } from "./Deployment/InteractiveHttpDrain";
 import { ExternalOAuthApps } from "./Auth/ExternalOAuth/ExternalOAuthApps";
 import { Auth } from "./Auth/Auth";
 /// <reference types="node" />
@@ -27,7 +28,8 @@ export class WebApplication {
 
         this.closing = (async () => {
             let failure: unknown;
-            for (const extension of this.serverExtensions.splice(0).reverse()) {
+            const extensions = this.serverExtensions.splice(0).reverse();
+            for (const extension of extensions) {
                 try { await extension.close(); }
                 catch (error) { failure = failure || error; }
             }
@@ -37,6 +39,11 @@ export class WebApplication {
                     if (error && (error as NodeJS.ErrnoException).code !== "ERR_SERVER_NOT_RUNNING") reject(error);
                     else resolve();
                 }));
+            }
+
+            // A disconnected HTTP/socket client can leave its handler writing after server.close().
+            for (const extension of extensions) {
+                if (extension instanceof InteractiveHttpDrain) await extension.waitForIdle();
             }
 
             if (failure) throw failure;

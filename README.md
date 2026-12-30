@@ -1183,3 +1183,35 @@ inbox for each subscriber. Queue jobs can run without a request. For delayed
 notifications reconcile when `notification.show_at` is reached, since the
 creation event occurs at persistence time. The listener runs after writes
 and failures are reported without repeating the committed operation.
+
+### Optional rolling HTTP drain
+
+`CoreDeploymentProtocols` matches `package.json.webframezDeploymentProtocols`. It advertises
+`interactive.v1` and `queue.handoff.v1` independently of package versions. The runtime
+must check the installed process and its live state separately.
+
+```ts
+// Register before socket telemetry and before attaching optional transports.
+const drain = InteractiveHttpDrain.configured({ ready: () => allDetachedWorkFinished() });
+const app = new WebApplication();
+app.boot({ extensions: [...(drain ? [drain] : []), sockets] });
+```
+
+With no `WEBFRAMEZ_HTTP_DRAIN`, the factory returns null and starts no timers. Linux
+supervisors can enable `WEBFRAMEZ_HTTP_DRAIN=interactive.v1`. After removing one PID
+from routing, WSM opens its root-owned Unix control channel and requests state.
+Admission closes for that listener. Unfinished HTTP handler promises and socket
+operations continue to count after a disconnect. Only a literal true from the
+host's detached-work check can acknowledge idle. Keep a single Core installation,
+including the Socket.IO extension, and await every effect in a handler or cover it
+in the readiness check. Ambiguous hook events block retirement. Losing the channel
+restores the listener before shutdown. Call `drain?.close()` on actual termination
+to prevent reopening, then await `app.close()` before releasing host resources.
+This waits for local handler completion without a cancellation timer. Closing the
+app directly does not perform a distributed admission or database check.
+
+For queue workers, the supervisor must verify the live main PID, worker name,
+status and counters for each member. SIGTERM stops additional claims. Running jobs
+can hand off only after persisting their result and a resumable state. Scheduled
+and interactive work require independent admission control before an exclusive
+migration. Never infer quiescence from disconnected clients or elapsed time.

@@ -1,3 +1,4 @@
+import { CoreDeploymentProtocols } from "../Deployment/CoreDeploymentProtocols";
 import { QueueAutomationGate, type ScheduledAutomation, validateAutomationOptions } from "../Queue/QueueAutomationGate";
 import { claimJob, dispatchGrouped } from "../Queue/QueueDispatch";
 import { QueueMonitor } from "../Queue/QueueMonitor";
@@ -75,7 +76,7 @@ export class QueueWorkerCommand extends ConsoleCommand {
 
     private publishRuntimeState(values: Record<string, any>) {
         this.runtimeState = { ...this.runtimeState, ...values, pid: process.pid, worker: this.workerKey,
-            protocol: "queue.handoff.v1", concurrency: this.workerConfig?.concurrency ?? 1, handoffs_completed: this.jobsHandedOff };
+            protocol: CoreDeploymentProtocols.queueHandoff, concurrency: this.workerConfig?.concurrency ?? 1, handoffs_completed: this.jobsHandedOff };
         const target = process.env.WEBFRAMEZ_QUEUE_STATE_FILE;
         if (!target) return;
         const temporary = `${target}.${process.pid}.tmp`;

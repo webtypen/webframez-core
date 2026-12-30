@@ -15,6 +15,8 @@ export * from "./BuildApplication";
 export * from "./BuildDependencies";
 export * from "./LambdaApplication";
 export * from "./WebApplication";
+export * from "./Deployment/CoreDeploymentProtocols";
+export * from "./Deployment/InteractiveHttpDrain";
 export * from "./Router/Route";
 export * from "./Router/Router";
 export { Request } from "./Router/Request";

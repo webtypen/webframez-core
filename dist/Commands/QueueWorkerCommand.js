@@ -13,6 +13,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.QueueWorkerCommand = void 0;
+const CoreDeploymentProtocols_1 = require("../Deployment/CoreDeploymentProtocols");
 const QueueAutomationGate_1 = require("../Queue/QueueAutomationGate");
 const QueueDispatch_1 = require("../Queue/QueueDispatch");
 const QueueMonitor_1 = require("../Queue/QueueMonitor");
@@ -92,7 +93,7 @@ class QueueWorkerCommand extends ConsoleCommand_1.ConsoleCommand {
     }
     publishRuntimeState(values) {
         var _a, _b;
-        this.runtimeState = Object.assign(Object.assign(Object.assign({}, this.runtimeState), values), { pid: process.pid, worker: this.workerKey, protocol: "queue.handoff.v1", concurrency: (_b = (_a = this.workerConfig) === null || _a === void 0 ? void 0 : _a.concurrency) !== null && _b !== void 0 ? _b : 1, handoffs_completed: this.jobsHandedOff });
+        this.runtimeState = Object.assign(Object.assign(Object.assign({}, this.runtimeState), values), { pid: process.pid, worker: this.workerKey, protocol: CoreDeploymentProtocols_1.CoreDeploymentProtocols.queueHandoff, concurrency: (_b = (_a = this.workerConfig) === null || _a === void 0 ? void 0 : _a.concurrency) !== null && _b !== void 0 ? _b : 1, handoffs_completed: this.jobsHandedOff });
         const target = process.env.WEBFRAMEZ_QUEUE_STATE_FILE;
         if (!target)
             return;

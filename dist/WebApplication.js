@@ -13,6 +13,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.WebApplication = void 0;
+const InteractiveHttpDrain_1 = require("./Deployment/InteractiveHttpDrain");
 const ExternalOAuthApps_1 = require("./Auth/ExternalOAuth/ExternalOAuthApps");
 const Auth_1 = require("./Auth/Auth");
 /// <reference types="node" />
@@ -40,7 +41,8 @@ class WebApplication {
             return this.closing;
         this.closing = (() => __awaiter(this, void 0, void 0, function* () {
             let failure;
-            for (const extension of this.serverExtensions.splice(0).reverse()) {
+            const extensions = this.serverExtensions.splice(0).reverse();
+            for (const extension of extensions) {
                 try {
                     yield extension.close();
                 }
@@ -55,6 +57,11 @@ class WebApplication {
                     else
                         resolve();
                 }));
+            }
+            // A disconnected HTTP/socket client can leave its handler writing after server.close().
+            for (const extension of extensions) {
+                if (extension instanceof InteractiveHttpDrain_1.InteractiveHttpDrain)
+                    yield extension.waitForIdle();
             }
             if (failure)
                 throw failure;

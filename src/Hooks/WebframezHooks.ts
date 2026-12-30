@@ -107,8 +107,8 @@ class WebframezHooksFacade {
         return this;
     }
 
-    hasListeners(eventName: WebframezHookEventName) {
-        return (this.handlers[eventName]?.size || 0) > 0;
+    hasListeners(eventName: WebframezHookEventName, handler?: WebframezHookHandler<any>) {
+        return handler ? this.handlers[eventName]?.has(handler) === true : (this.handlers[eventName]?.size || 0) > 0;
     }
 
     async emit<TEventName extends WebframezHookEventName>(

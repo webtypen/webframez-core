@@ -32,6 +32,8 @@ __exportStar(require("./BuildApplication"), exports);
 __exportStar(require("./BuildDependencies"), exports);
 __exportStar(require("./LambdaApplication"), exports);
 __exportStar(require("./WebApplication"), exports);
+__exportStar(require("./Deployment/CoreDeploymentProtocols"), exports);
+__exportStar(require("./Deployment/InteractiveHttpDrain"), exports);
 __exportStar(require("./Router/Route"), exports);
 __exportStar(require("./Router/Router"), exports);
 var Request_1 = require("./Router/Request");
