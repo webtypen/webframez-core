@@ -1,6 +1,6 @@
 {
     "name": "@webtypen/webframez-core",
-    "version": "0.3.136",
+    "version": "0.3.137",
     "webframezDeploymentProtocols": {
         "httpDrain": "interactive.v1",
         "queueHandoff": "queue.handoff.v1"
